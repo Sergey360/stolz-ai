@@ -4,7 +4,9 @@
 
 Stolz AI keeps a project’s conversations, file changes and checks together. A local service manages the queue. Close the browser tab and come back while your agent works.
 
-**[Download Stolz AI 2.5.1](https://github.com/Sergey360/stolz-ai/releases/tag/v2.5.1)**. With Python 3.12 or 3.13 installed, download `Stolz-AI.pyz` and run `python Stolz-AI.pyz` in your download directory. On macOS or Linux use `python3` if needed. The interface opens in your browser. For local setup with an agent or a Desktop build, choose `Stolz-AI-source.zip`.
+**[Download Stolz AI 2.6.0](https://github.com/Sergey360/stolz-ai/releases/tag/v2.6.0)**. With Python 3.12 or 3.13 installed, download `Stolz-AI.pyz` and run `python Stolz-AI.pyz` in your download directory. On macOS or Linux use `python3` if needed. The interface opens in your browser. For local setup with an agent or a Desktop build, choose `Stolz-AI-source.zip`.
+
+**Work in the terminal.** With the service running, open a second terminal and run `python Stolz-AI.pyz tui --lang en`. For scripts, use `task` commands with JSON output and `task watch TASK_ID --jsonl` for a JSON Lines event stream.
 
 Open a project, task or subtask in a separate window to follow two conversations side by side. Each window has a color and number. If two windows edit the same draft, compare the versions and choose which one to keep.
 
@@ -40,6 +42,7 @@ To switch languages, open **Настройки** (Settings), choose English in t
 | --- | --- |
 | Stolz AI | Run tasks in a browser or build the optional Rust desktop client from [these sources](desktop/README.md). Both use the same local service. A browser needs no Rust toolchain |
 | [Stolz AI Skills](https://github.com/Sergey360/stolz-ai-skills) | Install separate agent instructions for context management and checks if you want them |
+| [Terminal](docs/terminal.md) | Run `stolz tui --lang en` for the interactive client or `stolz task --help --lang en` for command examples. The guide is in Russian. |
 | Stolz AI Bridge | Run a standalone text API for GigaCode CLI with `giga2api` from its own distribution. The main application also has a separately started [text API](docs/local-api.md) via `stolz api` |
 
 Installing the application does not install Skills or launch Bridge. The API does not expose the task queue or automatic approvals. Older launchers and package names remain for existing profiles.

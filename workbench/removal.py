@@ -201,6 +201,7 @@ def forget_stage(store, task, row, erase):
             ("task:" + key + ":" + node + ":%",),
         )
         db.execute("DELETE FROM answer_receipts WHERE id=? AND node=?", (key, node))
+        db.execute("DELETE FROM terminal_requests WHERE id=? AND node=?", (key, node))
         if erase:
             for table in ("history", "results", "inbox"):
                 db.execute(

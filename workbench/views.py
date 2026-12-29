@@ -57,7 +57,26 @@ def _hex(value, size=32):
     )
 
 
-def _resolve(store, target, *, full):
+class ListingPaths:
+    """One read-only page under the store mutex. Never retain across requests."""
+
+    def __init__(self):
+        self.roots = {}
+        self.projects = {}
+
+    def root_id(self, path):
+        if path not in self.roots:
+            self.roots[path] = identity(folder(path))
+        return self.roots[path]
+
+    def project_key(self, home, path, policy_version):
+        scope = (home, path, policy_version)
+        if scope not in self.projects:
+            self.projects[scope] = preferences.describe(home, path)["key"]
+        return self.projects[scope]
+
+
+def _resolve(store, target, *, full, listing=None):
     if not isinstance(target, dict) or type(target.get("v")) is not int:
         raise Block(UNAVAILABLE)
     kind = target.get("kind")
@@ -115,20 +134,26 @@ def _resolve(store, target, *, full):
                 raise Block(UNAVAILABLE)
         if full:
             validate(store.home, task, "read")
-        elif (
-            identity(folder(task["root"])) != task["root_id"]
-            or current_policy != task["policy"]
-        ):
+        elif current_policy != task["policy"]:
             raise Block(UNAVAILABLE)
-    if preferences.describe(store.home, path)["key"] != key:
+        else:
+            paths = listing if listing is not None else ListingPaths()
+            if paths.root_id(task["root"]) != task["root_id"]:
+                raise Block(UNAVAILABLE)
+    # A full open, edit or navigation never trusts a list-time observation.
+    if full or listing is None:
+        actual = preferences.describe(store.home, path)["key"]
+    else:
+        actual = listing.project_key(store.home, path, current_policy)
+    if actual != key:
         raise Block(UNAVAILABLE)
 
 
-def check(store, target, *, full=True):
+def check(store, target, *, full=True, listing=None):
     """No fallback by name, by path or by last use. Never echo an untrusted target."""
     with store.mutex:
         try:
-            _resolve(store, target, full=full)
+            _resolve(store, target, full=full, listing=listing)
         except (Block, OSError, KeyError, TypeError, ValueError):
             raise Block(UNAVAILABLE) from None
         return dict(target)

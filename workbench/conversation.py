@@ -45,7 +45,7 @@ def check_target(t, data):
         raise Block("Сообщение относится к другому ходу или этапу. Проверьте адресата.")
 
 
-def enqueue(app, data, *, material=False):
+def enqueue(app, data, *, material=False, acknowledge=None):
     from .api_steps import PREFIX
 
     store = app.store
@@ -104,6 +104,8 @@ def enqueue(app, data, *, material=False):
             t,
             "queued",
             "Сообщение ожидает передачи",
+            event_node=data.get("node", ""),
+            acknowledge=acknowledge,
             mutation=lambda db: db.execute(
                 "INSERT INTO inbox(token,id,node,rev,payload,state,at) VALUES (?,?,?,?,?,?,?)",
                 row,

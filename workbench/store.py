@@ -123,6 +123,15 @@ class Store:
                 token TEXT PRIMARY KEY, id TEXT NOT NULL REFERENCES tasks_v2(id) ON DELETE CASCADE,
                 node TEXT NOT NULL, question TEXT NOT NULL, intent TEXT NOT NULL,
                 UNIQUE(id,node,question))""")
+            from .terminal_history import initialize
+
+            from .terminal_requests import initialize as initialize_requests
+
+            initialize(self.db)
+            initialize_requests(self.db)
+            from .terminal_forms import initialize as initialize_forms
+
+            initialize_forms(self.db)
         except BaseException:
             if hasattr(self, "db"):
                 self.db.close()
@@ -526,7 +535,7 @@ class Store:
             (t["revision"], t.get("focus", ""), compact(data))
         )
 
-    def save(self, t, kind=None, msg=None, *, mutation=None, event_node=None):
+    def save(self, t, kind=None, msg=None, *, mutation=None, event_node=None, acknowledge=None):
         with self.mutex, self.db:
             if self.retired("removedTask", digest(t["id"])):
                 raise Block("Задача удалена")
@@ -582,6 +591,10 @@ class Store:
                 )
             self._card(t)
             self._remember_sessions(t)
+            # Acknowledgements reference the job row, including a just-created job.
+            # A failed receipt rolls back the job, history and inbox together.
+            if acknowledge:
+                acknowledge(self.db, t["id"])
             self.notify(t["id"])
 
     def remove(self, task):

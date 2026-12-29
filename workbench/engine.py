@@ -240,10 +240,12 @@ class Engine:
             ).fetchone()
             return row[0] if row else None
 
-    def submit(self, data):
+    def submit(self, data, *, acknowledge=None):
         with self.admission():
             if "request" not in data:
-                return self._submit(data)
+                return self._submit(data, acknowledge=acknowledge)
+            if acknowledge is not None:
+                raise Block("Укажите один способ подтверждения запроса")
             request = clean(data["request"], 96)
             with self.store.mutex:
                 prior = self.submitted(request)
@@ -260,7 +262,7 @@ class Engine:
                 with self.store.mutex:
                     self.submitting.remove(request)
 
-    def _submit(self, data, *, exercise=None):
+    def _submit(self, data, *, exercise=None, acknowledge=None):
         self.authorize()
         with self.store.mutex:
             effective = preferences.prepare(self.store, data)
@@ -283,7 +285,7 @@ class Engine:
                     t["exercise"] = exercise == "tutorial"
                 if scope.unbound(t):
                     scope.planning(t)
-                self.store.save(t, "user", t["goal"])
+                self.store.save(t, "user", t["goal"], acknowledge=acknowledge)
             except BaseException:
                 if t.get("feature"):
                     self.store.feature(t["feature"], "inspect")
@@ -302,6 +304,7 @@ class Engine:
         generation=None,
         node=None,
         answer_token=None,
+        acknowledge=None,
     ):
         with self.store.mutex:
             t = self.store.get(key)
@@ -542,7 +545,7 @@ class Engine:
                 t["state"] = "manual" if t["route"] == "manual" else "queued"
                 if scope.unbound(t):
                     scope.planning(t)
-                self.store.save(t, "user", message, mutation=record)
+                self.store.save(t, "user", message, mutation=record, acknowledge=acknowledge)
                 self.wake.set()
                 return
             if t.get("question") and op == "resume":

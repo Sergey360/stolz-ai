@@ -69,6 +69,15 @@ def request(info, endpoint, data):
 
 
 def run():
+    if "task" in sys.argv[1:] or "tui" in sys.argv[1:]:
+        from . import terminal
+
+        target = terminal.entry(sys.argv[1:])
+        if target:
+            code = terminal.run(*target, location)
+            if code:
+                raise SystemExit(code)
+            return
     # Keep profile selection usable without importing the entire controller in a window helper.
     from .api_profiles import take_variables
     from .engine import Engine
@@ -77,7 +86,10 @@ def run():
     api_variables = take_variables()
     if os.name != "nt":
         os.umask(0o077)
-    parser = argparse.ArgumentParser(prog="stolz", description="Stolz AI")
+    parser = argparse.ArgumentParser(
+        prog="stolz", description="Stolz AI",
+        epilog="stolz task --help  ·  stolz tui --help",
+    )
     parser.add_argument("--home", type=Path, help="Личный каталог Stolz AI")
     parser.add_argument("--agent", type=Path, help="Путь к установленному GigaCode")
     parser.add_argument("--no-browser", action="store_true")

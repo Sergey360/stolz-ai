@@ -297,6 +297,10 @@ def dispatch(server, method, data):
     app = server.app
     if method.startswith("api-"):
         return app.api_steps.handle(method, data)
+    if method == "terminal":
+        from .terminal_service import handle
+
+        return handle(server, data)
     if method == "view-register":
         return server.windows.assign(app.store)
     if method == "view-resolve":
@@ -541,7 +545,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.begin_window()
         if self.path in (
             "/api/desktop-feed", "/api/desktop-options", "/api/desktop-target",
-            "/api/desktop-content",
+            "/api/desktop-content", "/api/terminal",
         ) and (
             not hasattr(self, "window_until") or "Origin" in self.headers
         ):
@@ -560,6 +564,7 @@ class Handler(BaseHTTPRequestHandler):
             or not self.path.startswith("/api/")
             or self.headers.get_all("Authorization") != [auth]
             or not token
+            or method == "terminal" and not hmac.compare_digest(token, self.server.token)
             or method in views.EXCHANGE and self.headers.get("Origin") != self.server.origin
             or not (
                 hmac.compare_digest(token, self.server.token)
