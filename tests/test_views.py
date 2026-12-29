@@ -15,9 +15,14 @@ from workbench.server import Server, api
 
 class WindowsCase(unittest.TestCase):
     def setUp(self):
+        from unittest.mock import patch
+
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.directory = Path(tmp.name).resolve()
+        # A question can outlive its engine. Keep its ownership in this fixture
+        # even when the OS reuses an inode for the next temporary project.
+        self.enterContext(patch("workbench.resources.DIRECTORY", self.directory / "owners"))
         self.app = Engine(self.directory / "profile")
         self.addCleanup(self.app.close)
         self.store = self.app.store
