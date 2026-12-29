@@ -165,6 +165,52 @@ int32_t stolz_claim(const char *identity) {
     return 1;
 }
 
+// Use an in-process template matching the workspace logo. Looking up the
+// application icon can block the main thread waiting on the system icon service.
+static NSImage *statusGlyph(void) {
+    NSImage *image = [NSImage imageWithSize:NSMakeSize(18, 18)
+                                   flipped:YES
+                            drawingHandler:^BOOL(NSRect bounds) {
+        NSBezierPath *mark = [NSBezierPath bezierPath];
+        [mark moveToPoint:NSMakePoint(56, 5)];
+        [mark lineToPoint:NSMakePoint(25, 5)];
+        [mark curveToPoint:NSMakePoint(5, 23)
+             controlPoint1:NSMakePoint(13.4, 5) controlPoint2:NSMakePoint(5, 12.6)];
+        [mark curveToPoint:NSMakePoint(13.3, 37.5)
+             controlPoint1:NSMakePoint(5, 29) controlPoint2:NSMakePoint(8.1, 34.2)];
+        [mark lineToPoint:NSMakePoint(26.8, 24)];
+        [mark lineToPoint:NSMakePoint(23, 24)];
+        [mark curveToPoint:NSMakePoint(19.9, 21.3)
+             controlPoint1:NSMakePoint(21, 24) controlPoint2:NSMakePoint(19.9, 22.9)];
+        [mark curveToPoint:NSMakePoint(24, 18)
+             controlPoint1:NSMakePoint(19.9, 19.5) controlPoint2:NSMakePoint(21.3, 18)];
+        [mark lineToPoint:NSMakePoint(43, 18)];
+        [mark closePath];
+
+        NSBezierPath *bottom = [mark copy];
+        NSAffineTransform *turn = [NSAffineTransform transform];
+        turn.transformStruct = (NSAffineTransformStruct){-1, 0, 0, -1, 64, 64};
+        [bottom transformUsingAffineTransform:turn];
+        [mark appendBezierPath:bottom];
+
+        [mark moveToPoint:NSMakePoint(15.2, 41)];
+        [mark lineToPoint:NSMakePoint(35, 21.2)];
+        [mark lineToPoint:NSMakePoint(49, 21.2)];
+        [mark lineToPoint:NSMakePoint(29.2, 41)];
+        [mark closePath];
+
+        NSAffineTransform *fit = [NSAffineTransform transform];
+        [fit translateXBy:NSMinX(bounds) yBy:NSMinY(bounds)];
+        [fit scaleXBy:NSWidth(bounds) / 64.0 yBy:NSHeight(bounds) / 64.0];
+        [mark transformUsingAffineTransform:fit];
+        [NSColor.blackColor setFill];
+        [mark fill];
+        return YES;
+    }];
+    image.template = YES;
+    return image;
+}
+
 uint32_t stolz_apply(bool tray, bool keys, bool alert, const char *tooltip) {
     if (!keys && keyRef) {
         UnregisterEventHotKey(keyRef);
@@ -178,9 +224,8 @@ uint32_t stolz_apply(bool tray, bool keys, bool alert, const char *tooltip) {
     if (tray) {
         if (!panel.item) {
             panel.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-            NSImage *image = [NSApp.applicationIconImage copy];
-            image.size = NSMakeSize(18, 18);
-            panel.item.button.image = image;
+            panel.item.button.image = statusGlyph();
+            [panel.item.button setAccessibilityLabel:@"Stolz AI"];
             panel.item.button.imagePosition = NSImageLeft;
         }
         panel.item.button.toolTip = label(tooltip);

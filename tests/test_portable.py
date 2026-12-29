@@ -139,6 +139,11 @@ class Portable(unittest.TestCase):
                 self.assertEqual(check.call_count, 1)
             self.assertEqual([f.suffix for f in stage.glob("portable-*/*")], [".gz"])
 
+    def test_macos_status_item_avoids_synchronous_icon_service(self):
+        menu = (build.ROOT / "desktop/platform/menubar.m").read_text("utf-8")
+        self.assertNotRegex(menu, r"applicationIconImage|iconForFile:|iconForURL:")
+        self.assertIn("image.template = YES", menu)
+
     def test_profile_contains_a_real_format_10_plan(self):
         from desktop import accept
         from workbench import scenarios
