@@ -1,5 +1,6 @@
 """Exercise an actual relocated package using a throwaway profile and no provider."""
 
+import argparse
 from contextlib import contextmanager
 from http.client import HTTPConnection
 import json
@@ -83,12 +84,71 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
+def save_plan(app):
+    from workbench import scenarios
+
+    plan = dict(format=1, name="Portable", inputs=[dict(id="p", name="Brief")],
+                steps=[dict(id="read", name="Read", mode="manual", needs=["p"],
+                            instruction="Review the example")])
+    scenarios.handle(app, "studio-save", dict(kind="plan", value=plan))
+
+
+def previous_profile(directory, expected, console):
+    # This function runs in a separate Python process with the pinned previous
+    # release on sys.path. Only a disposable profile crosses the version boundary.
+    from workbench import scenarios
+    from workbench.store import schema_level
+
+    require(VERSION == "2.9.0", "Unexpected previous version.")
+    with trial.laboratory(directory, reopen=bool(expected)) as (home, job, server):
+        app = server.app
+        if not expected:
+            save_plan(app)
+            old = Local(home)
+            answer = subprocess.run(
+                [*console, "--window-io", "--existing", "--home", home],
+                input=b'{"op":"sync"}\n', capture_output=True, timeout=40, **trial.hidden(),
+            )
+            require(answer.returncode == 2 and not answer.stdout,
+                    "Unexpected reply to incompatible native client.")
+            require(old.call("ping")["version"] == VERSION, "Previous service was displaced.")
+        else:
+            require(job == expected, "Prior version selected a different task.")
+        require(schema_level(app.store.db) == 10, "Profile format changed.")
+        require(app.store.get(job)["state"] == "done", "Saved task lost.")
+        items = scenarios.handle(app, "studio-list", {})["library"]
+        require([(row["name"], row["revision"]) for row in items] == [("Portable", 1)],
+                "Saved plan missing on previous version.")
+        return job
+
+
+def prior_process(previous, directory, console, env, job=""):
+    # The current harness is loaded by absolute path. Its application imports
+    # resolve against the separately checked out release, never the active tree.
+    launcher = (
+        "import runpy, sys; from pathlib import Path; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "probe = runpy.run_path(sys.argv[2])['previous_profile']; "
+        "print(probe(Path(sys.argv[3]), sys.argv[4], sys.argv[5:]))"
+    )
+    receipt = subprocess.run(
+        [sys.executable, "-I", "-B", "-X", "utf8", "-c", launcher,
+         previous, Path(__file__).resolve(), directory, job, *console],
+        env=env, cwd=directory, check=True, stdout=subprocess.PIPE,
+        stdin=subprocess.DEVNULL, timeout=70, **trial.hidden(),
+    )
+    result = receipt.stdout.decode("ascii").strip()
+    require(bool(result) and (not job or result == job), "Inconsistent rollback.")
+    return result
+
+
 def profile(root):
     home = root / "Профиль"
     home.mkdir(mode=0o700)
     app = Engine(home)
     try:
         job = trial.seed(app, root)
+        save_plan(app)
     finally:
         app.close()
     return home, job
@@ -165,33 +225,50 @@ def check_window(program, root, env, home):
             require(child.wait(timeout=75) == 0, "Native window check failed.")
         except subprocess.TimeoutExpired:
             if sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS") == "true":
-                # Report only call-site categories from this synthetic process.
-                from contextlib import suppress
-                with suppress(OSError, subprocess.SubprocessError):
+                # Report symbols from the main thread of this isolated
+                # synthetic process only. Do not retain dumps, paths or values.
+                import re
+                try:
+                    capture = root / "trace"
                     report = subprocess.run(
-                        ["/usr/bin/sample", str(child.pid), "1", "-mayDie", "-file", root / "trace"],
-                        timeout=8, capture_output=True,
+                        ["/usr/bin/sample", str(child.pid), "1", "5", "-file", capture],
+                        timeout=45, capture_output=True,
                     )
-                    if report.returncode == 0:
-                        trace = (root / "trace").read_text("utf-8", errors="replace")
-                        main = trace.partition("Call graph:")[2].split("Thread_", 2)
-                        for name in ("Metal", "NSAlert", "runModal", "runMode", "NSApplication",
-                                     "gpui", "stolz_", "dispatch_sync", "dispatch_semaphore",
-                                     "CVDisplayLink", "mach_msg", "pthread"):
-                            if len(main) > 1 and name in main[1]:
-                                print("Main thread sample:", name, flush=True)
+                    print("Main thread sample status:", report.returncode, flush=True)
+                    if capture.is_file():
+                        raw = capture.read_text("utf-8", errors="replace")
+                        threads = raw.partition("Call graph:")[2].split("Thread_", 2)
+                        if len(threads) > 1:
+                            shown = set()
+                            for row in threads[1].splitlines()[1:90]:
+                                symbol = row.split("(in ", 1)[0].strip("0123456789 +!:|")
+                                if not re.fullmatch(r"[a-zA-Z_<>\-+\[\]][\w:()<> +\[\].\-]{2,165}", symbol):
+                                    continue
+                                if symbol not in shown:
+                                    print("Main frame:", symbol, flush=True)
+                                    shown.add(symbol)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print("Sampling unavailable:", type(exc).__name__, flush=True)
             raise
         finally:
             if child.poll() is None:
                 child.kill()
 
 
-def exercise(file, directory, *, x11=False):
+def exercise(file, directory, *, x11=False, previous=None):
     root = directory.resolve(strict=True)
     env = environment(root)
-    home, job = profile(root)
-    marker = home / "service.json"
     with relocated(file, root) as (program, console):
+        if previous is not None:
+            data = root / "Профиль"
+            data.mkdir(mode=0o700)
+            home = data / "profile"
+            job = prior_process(previous, data, console, env)
+            print("2.9.0 profile saved. Incompatible client refused.", flush=True)
+        else:
+            home, job = profile(root)
+        marker = home / "service.json"
+
         def cli(*args, data=b""):
             return subprocess.run(
                 [*console, *args], input=data, stdout=subprocess.PIPE,
@@ -225,6 +302,9 @@ def exercise(file, directory, *, x11=False):
                 check=True, timeout=30, cwd=root, env=env, **trial.hidden(),
             )
             browser(owner, job)
+            plans = owner.call("studio-list")["library"]
+            require([(p["name"], p["revision"]) for p in plans] == [("Portable", 1)],
+                    "Library was not preserved.")
             print("Embedded runtime, saved job, owner, browser and version isolation passed.", flush=True)
             check_window(program, root, env, home)
             if x11:
@@ -238,6 +318,9 @@ def exercise(file, directory, *, x11=False):
             require(json.loads(reopened)["value"]["current"]["id"] == job, "History lost.")
         finally:
             stop()
+        if previous is not None:
+            prior_process(previous, data, console, env, job)
+            print("2.9.0 reopened the original task and plan at format 10.", flush=True)
         if file.suffix != ".AppImage":
             # Negative checks modify only the disposable extracted copy.
             refuse_damage(console[0], root, env)
@@ -285,10 +368,15 @@ def select(source, target, suffix):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--x11", action="store_true", help="Check a dedicated Xvfb display")
+    args = parser.parse_args()
+    require(args.x11 == (sys.platform == "linux"), "Linux acceptance needs a dedicated X11 display.")
+    previous = Path("previous").resolve(strict=True)
     require(os.environ["GITHUB_REF_NAME"] == "packaging/" + VERSION, "Wrong release.")
     file = select(Path("incoming"), os.environ["EXPECTED"], os.environ["EXTENSION"])
     with tempfile.TemporaryDirectory() as test:
-        exercise(file, Path(test), x11=sys.argv[1:] == ["--x11"])
+        exercise(file, Path(test), x11=args.x11, previous=previous)
     destination = Path("accepted")
     destination.mkdir()
     file.rename(destination / file.name)

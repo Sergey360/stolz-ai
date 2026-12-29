@@ -139,6 +139,25 @@ class Portable(unittest.TestCase):
                 self.assertEqual(check.call_count, 1)
             self.assertEqual([f.suffix for f in stage.glob("portable-*/*")], [".gz"])
 
+    def test_profile_contains_a_real_format_10_plan(self):
+        from desktop import accept
+        from workbench import scenarios
+        from workbench.engine import Engine
+        from workbench.store import schema_level
+
+        home, job = accept.profile(self.root)
+        app = Engine(home)
+        try:
+            self.assertEqual(schema_level(app.store.db), 10)
+            self.assertEqual(app.store.get(job)["state"], "done")
+            plans = scenarios.handle(app, "studio-list", {})["library"]
+            self.assertEqual([(item["kind"], item["name"]) for item in plans],
+                             [("plan", "Portable")])
+        finally:
+            app.close()
+        with self.assertRaisesRegex(RuntimeError, "Unexpected previous version"):
+            accept.previous_profile(self.root, "", [])
+
     def test_x11_rejects_empty_or_uniform_graphics(self):
         from desktop.accept import has_picture
 
@@ -178,7 +197,8 @@ class Portable(unittest.TestCase):
         for target in portable.PLATFORMS.values():
             self.assertIn(target + ": ${{ steps.binding.outputs." + target + " }}", workflow)
         self.assertNotIn("--versioned-dirs", workflow)
-        self.assertIn("python -u -m desktop.accept", workflow)
+        self.assertIn("python -u -m desktop.accept --x11", workflow)
+        self.assertRegex(workflow, r"ref: [0-9a-f]{40} # 2\.9\.0\n +path: previous\n")
         self.assertIn("path: accepted/Stolz-AI-", workflow)
         self.assertIn("github.run_attempt", workflow)
         self.assertIn("GITHUB_REF_NAME", workflow)

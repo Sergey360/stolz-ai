@@ -33,6 +33,19 @@ static StolzPanel *panel;
 
 @implementation StolzPanel
 
+// Wait until GPUI has created its NSApplication subclass before accessing
+// the system notification service. Install the delegate before didFinish.
+- (void)willLaunch:(NSNotification *)note {
+    if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"ai.stolz.desktop"]) {
+        @try {
+            self.center = [UNUserNotificationCenter currentNotificationCenter];
+            self.center.delegate = self;
+        } @catch (NSException *exception) {
+            self.center = nil;
+        }
+    }
+}
+
 - (void)chosen:(NSMenuItem *)sender {
     if ((sender.tag >= 1 && sender.tag <= 5) || sender.tag == 11) postEvent((uint32_t)sender.tag, 0);
 }
@@ -100,14 +113,8 @@ void stolz_prepare(StolzCallback callback) {
     postEvent = callback;
     panel = [StolzPanel new];
     panel.session = NSUUID.UUID.UUIDString;
-    if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"ai.stolz.desktop"]) {
-        @try {
-            panel.center = [UNUserNotificationCenter currentNotificationCenter];
-            panel.center.delegate = panel;
-        } @catch (NSException *exception) {
-            panel.center = nil;
-        }
-    }
+    [NSNotificationCenter.defaultCenter addObserver:panel selector:@selector(willLaunch:)
+        name:NSApplicationWillFinishLaunchingNotification object:nil];
 }
 
 static OSStatus hotkey(EventHandlerCallRef handler, EventRef event, void *unused) {

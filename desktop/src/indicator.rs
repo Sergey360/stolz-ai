@@ -634,6 +634,9 @@ pub fn run(options: Options) -> bool {
         eprintln!("Desktop check: starting the native platform.");
     }
     let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    if options.smoke {
+        eprintln!("Desktop check: native platform ready.");
+    }
     let reopen = tx.clone();
     app.on_reopen(move |_| {
         let _ = reopen.try_send(Action::Open);
@@ -642,7 +645,13 @@ pub fn run(options: Options) -> bool {
     platform::prepare(tx.clone());
     let ok = Rc::new(Cell::new(false));
     let end = ok.clone();
+    if options.smoke {
+        eprintln!("Desktop check: entering the application event loop.");
+    }
     app.run(move |app| {
+        if options.smoke {
+            eprintln!("Desktop check: application launched.");
+        }
         let close = tx.clone();
         app.on_window_closed(move |_, id| {
             let _ = close.try_send(Action::Closed(id));
@@ -677,6 +686,9 @@ async fn manage(
     else {
         return false;
     };
+    if opts.smoke {
+        eprintln!("Desktop check: profile identity received.");
+    }
     let native = match platform::Native::new(key, tx.clone()) {
         Ok(Some(own)) => own,
         Ok(None) => return !opts.smoke,
@@ -714,11 +726,17 @@ async fn manage(
         #[cfg(feature = "lab")]
         runs: 0,
     };
+    if shell.opts.smoke {
+        eprintln!("Desktop check: profile claimed, requesting initial state.");
+    }
     // Do not race the service owner against the window's initial read.
     if !shell.source.request(json!({"op":"pulse","allow":false})) {
         return false;
     }
     let initial = shell.source.replies.recv().await.ok();
+    if shell.opts.smoke {
+        eprintln!("Desktop check: applying initial menu state.");
+    }
     shell.reply(initial, cx);
     if shell.opts.smoke {
         eprintln!("Desktop check: opening the task window.");
