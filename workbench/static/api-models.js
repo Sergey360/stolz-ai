@@ -109,7 +109,10 @@ function editor(row, back, catalog = null) {
     "<details><summary>" + esc(l("apiLevels")) + "</summary>" +
       field(l("apiLevels"), input("apiLevels", (row.efforts || []).join(", "))) +
       hint(l("apiLevelHint")) + "</details>" +
-    rootChoices(row) + (row.id ? hint(l("apiUpdateHint")) : ""),
+    '<details id="apiFeatures"><summary>'+esc(l("stCapabilities"))+"</summary>"+
+      hint(l("stFeatureHint"))+
+      ["vision","pdf","generate"].map((k) => box("apiCap_"+k,l("stCap_"+k),row.features?.includes(k))).join("")+
+      "</details>" + rootChoices(row) + (row.id ? hint(l("apiUpdateHint")) : ""),
     button("apiList", l("back")) + main("apiSave", "save"));
   actions.apiList = back;
   function login() {
@@ -126,7 +129,12 @@ function editor(row, back, catalog = null) {
       $("#apiKey").disabled = event.target.checked;
     };
   }
+  function resetCapabilities() {
+    for (const input of $$("#apiFeatures input")) input.checked = false;
+  }
+  $("#apiProtocol").onchange = resetCapabilities;
   $("#apiBase").oninput = () => {
+    resetCapabilities();
     login();
     if ($("#apiPick")) $("#apiPick").disabled = text("apiBase") !== row.base;
     $("#apiLevels").value = "";
@@ -139,7 +147,8 @@ function editor(row, back, catalog = null) {
   const populate = (value) => {
     $("#apiLevel").innerHTML = levelSelect("apiEffort", levels(), value);
   };
-  const setModel = () => {
+  const setModel = (edited = true) => {
+    if (edited) resetCapabilities();
     const id = text("apiModel");
     const sameServer = text("apiBase") === row.base;
     const choices = sameServer && Object.hasOwn(models, id) ? models[id] : [];
@@ -156,7 +165,7 @@ function editor(row, back, catalog = null) {
     $("#apiModel").value = text("apiPick");
     setModel();
   };
-  if (row.model && Object.hasOwn(models, row.model) && !row.efforts?.length) setModel();
+  if (row.model && Object.hasOwn(models, row.model) && !row.efforts?.length) setModel(false);
   else populate(row.effort);
   actions.apiSave = (el) => {
     const payload = {
@@ -165,6 +174,7 @@ function editor(row, back, catalog = null) {
       variable: $("#apiVariable")?.value.trim() || "", model: text("apiModel"),
       effort: text("apiEffort"), efforts: levels(),
       standalone: $("#apiDetached").checked,
+      features: ["vision","pdf","generate"].filter((k) => $("#apiCap_"+k).checked),
       roots: $$(".apiRoots input:checked").map((input) => input.dataset.root),
     };
     clearKey();

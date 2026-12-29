@@ -1,5 +1,6 @@
-"""Direct, bounded, non-streaming OpenAI-compatible text requests. No SDK or retries."""
+"""Direct, bounded, non-streaming OpenAI-compatible requests. No SDK or retries."""
 
+import base64
 import http.client
 import json
 import re
@@ -9,6 +10,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from .materials import MAX_BINARY_BODY, MAX_FILE, MAX_IMAGE_REPLY
 from .paths import Block, clean
 
 
@@ -18,7 +20,8 @@ TIMEOUT = 150
 CATALOG_TIMEOUT = 15
 CONNECT_TIMEOUT = 10
 CONNECTING = threading.BoundedSemaphore(2)
-RESOURCES = {"chat": "/chat/completions", "responses": "/responses", "catalog": "/models"}
+RESOURCES = {"chat": "/chat/completions", "responses": "/responses", "catalog": "/models",
+             "images": "/images/generations"}
 
 
 class Refused(Exception):
@@ -102,6 +105,32 @@ def catalog(data):
     return result
 
 
+def usage(data, headers, credential):
+    """Report only bounded numeric receipt fields. Unknown spend must stay unknown."""
+    result = {}
+    counts = data.get("usage")
+    if isinstance(counts, dict):
+        total = counts.get("total_tokens")
+        if type(total) is int and 0 <= total < 10**12:
+            result["tokens"] = total
+    prices = headers.get_all("x-litellm-response-cost", [])
+    if len(prices) == 1 and re.fullmatch(r"\d{1,7}(?:\.\d{1,20})?(?:[eE]-\d{1,2})?", prices[0]):
+        result["usd"] = prices[0]
+    return {} if credential and credential in json.dumps(result) else result
+
+
+def image_result(data, credential):
+    if data.get("error") or data.get("tool_calls") or data.get("url"):
+        raise Refused("format")
+    item, = data["data"]
+    if not isinstance(item, dict) or item.get("url") or not isinstance(item.get("b64_json"), str):
+        raise Refused("format")
+    raw = base64.b64decode(item["b64_json"], validate=True)
+    if not raw or len(raw) > MAX_FILE or credential and credential.encode() in raw:
+        raise Refused("format")
+    return dict(image=raw, reportedModel=identifier(data["model"]) if data.get("model") else None)
+
+
 def text_result(protocol, data):
     if data.get("error") or data.get("incomplete_details"):
         raise Refused("incomplete")
@@ -149,6 +178,7 @@ class Call:
     def __init__(self):
         self.interrupted = threading.Event()
         self.sock = None
+        self.usage = {}
 
     def stop(self):
         self.interrupted.set()
@@ -195,11 +225,11 @@ class Call:
         if self.interrupted.is_set() or self.sock is None:
             raise Refused("network")
 
-    def request(self, base, protocol, body, authorize, *, seconds=None):
+    def request(self, base, protocol, body, authorize, *, seconds=None, attachments=False):
         parts = urlsplit(address(base))
         endpoint = parts.path + RESOURCES[protocol]
         raw = json.dumps(body, ensure_ascii=False, allow_nan=False).encode() if body is not None else None
-        if raw and len(raw) > 192 * 1024:
+        if raw and len(raw) > (MAX_BINARY_BODY if attachments else 192 * 1024):
             raise Refused("size")
         timeout = CATALOG_TIMEOUT if protocol == "catalog" else TIMEOUT
         if seconds is not None:
@@ -257,21 +287,26 @@ class Call:
                 or response.headers.get_content_type() != "application/json"
                 or response.getheader("Content-Encoding", "identity") != "identity"):
             raise Refused("format")
+        limit = MAX_IMAGE_REPLY if protocol == "images" else MAX_BYTES
         lengths = response.headers.get_all("Content-Length", [])
         transfer = response.headers.get_all("Transfer-Encoding", [])
         if len(lengths) > 1 or transfer and (lengths or transfer != ["chunked"]):
             raise Refused("format")
-        if lengths and (not re.fullmatch("[0-9]{1,9}", lengths[0]) or int(lengths[0]) > MAX_BYTES):
+        if lengths and (not re.fullmatch("[0-9]{1,9}", lengths[0]) or int(lengths[0]) > limit):
             raise Refused("size")
-        raw = response.read(MAX_BYTES + 1)
+        raw = response.read(limit + 1)
         if self.interrupted.is_set() or lengths and len(raw) != int(lengths[0]):
             raise Refused("network")
-        if len(raw) > MAX_BYTES:
+        if len(raw) > limit:
             raise Refused("size")
         try:
             obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid)
             if not isinstance(obj, dict):
                 raise ValueError
+            if protocol != "catalog":
+                self.usage = usage(obj, response.headers, credential)
+            if protocol == "images":
+                return image_result(obj, credential)
             result = catalog(obj) if protocol == "catalog" else text_result(protocol, obj)
             encoded = json.dumps(result, ensure_ascii=False)
             encoded.encode("utf-8")

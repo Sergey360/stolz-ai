@@ -237,4 +237,4 @@ def task_view(task):
 
 def presentation(a):
     return {key: a[key] for key in ("connection", "label", "recipient", "protocol", "model",
-                                     "budget", "inputs") if key in a}
+                                     "budget", "inputs", "features") if key in a}

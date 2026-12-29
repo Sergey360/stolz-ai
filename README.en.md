@@ -4,9 +4,11 @@
 
 Stolz AI keeps a project’s conversations, file changes and checks together. A local service manages the queue. Close the browser tab and come back while your agent works.
 
-**[Download Stolz AI 2.8.0](https://github.com/Sergey360/stolz-ai/releases/tag/v2.8.0)**. With Python 3.12 or 3.13 installed, download `Stolz-AI.pyz` and run `python Stolz-AI.pyz` in your download directory. On macOS or Linux use `python3` if needed. The interface opens in your browser. For local setup with an agent or a Desktop build, choose `Stolz-AI-source.zip`.
+**[Download Stolz AI 2.9.0](https://github.com/Sergey360/stolz-ai/releases/tag/v2.9.0)**. With Python 3.12 or 3.13 installed, download `Stolz-AI.pyz` and run `python Stolz-AI.pyz` in your download directory. On macOS or Linux use `python3` if needed. The interface opens in your browser. For local setup with an agent or a Desktop build, choose `Stolz-AI-source.zip`.
 
-**Build a pipeline.** Select part of a reply and click **Run with…** to send it to another model. Add a return to the same author or continue manually. Open **Pipelines** in the browser to save a sequence, change connections or review a result. Steps run one at a time. Saving a pipeline, its assignment profile or a run upgrades the local database to format 9.
+**Build a pipeline.** Select part of a reply and click **Run with…** to send it to another model. Add a return to the same author or continue manually. Open **Pipelines** in the browser to save a sequence, change connections or review a result. Steps run one at a time. Saving a pipeline, an assignment profile, run state or attachment capabilities upgrades the local database to format 10.
+
+**[Files and images](docs/guide.md#materials).** Try **Pipelines → Text and image** to prepare a ZIP on your own device without calling a model. Select **Map** to see how each file reaches its recipients. After changing a version, rerun just the steps that depended on it.
 
 **Build a team for a task.** In your browser, open **Settings → Teams → Create team**. Have Codex CLI edit code, ask Qwen Code CLI to review it, and send feedback back to the original Codex session. You can also use an API model to plan or review. Check recipients and project access before starting. One worker slot is enough.
 

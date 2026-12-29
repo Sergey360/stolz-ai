@@ -6,6 +6,10 @@ import {
 } from "./widgets.js";
 import { selectionKit } from "./teams.js";
 import { watchRun } from "./studio-run.js";
+import { bindMap, diagram, newMap, viewSwitch } from "./studio-map.js";
+import {
+  binary, bindEntry, checkUploads, clearUploads, entry, formatField, keepUploads, stagedLabel, typeName,
+} from "./studio-materials.js";
 
 const tr = (k) => l("st" + k);
 const status = (s) => tr(s === "author" ? "activeAuthor" : s);
@@ -53,14 +57,15 @@ function display(view, heading, html, footer = "") {
     if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
   }
 }
-function ready() {
+function ready(consumed) {
+  clearUploads(consumed);
   stopWatching?.();
   stopWatching = null;
   lastRun = null;
 }
 async function catalogForStudio() {
   const [library, registry] = await Promise.all([api("studio-list", { offset }), api("api-profiles")]);
-  return { ...library, kit: selectionKit(registry.profiles) };
+  return { ...library, profiles: registry.profiles, kit: selectionKit(registry.profiles) };
 }
 async function start(view, el, context = null, selected = "") {
   const epoch = ++pendingOpen;
@@ -115,15 +120,16 @@ function shelf(context) {
       <small>${esc(tr(mode))}</small></span></div>`).join("");
   const intro = `<div class="stWelcome"><div>
     <h3>${esc(tr("Empty"))}</h3>${hint(tr("Lead"))}<div class="row wrap">
-    ${main("stNew","New","plus")}${btn("stSample","Example","play")}</div></div>
+    ${main("stNew","New","plus")}${btn("stSample","Example","play")}${btn("stFileSample","PackExample","archive")}</div></div>
     <div class="stSample" aria-hidden="true">${sample}</div></div>`;
   display("library", tr("Studio"), `<div class="stShelf">
     ${!plans.length ? intro : `<div class="row wrap"><h3>${esc(tr("Mine"))}</h3><span class="sp"></span>
-        ${btn("stSample","Example","play")}${main("stNew","New","plus")}</div><div class="stBookcase">${rows}</div>`}
+        ${btn("stFileSample","PackExample","archive")}${btn("stSample","Example","play")}${main("stNew","New","plus")}</div><div class="stBookcase">${rows}</div>`}
     ${title(tr("Runs"))}${runs || hint(tr("NoRuns"))}<div class="row wrap">
     ${offset ? btn("stNewer","Newer","back") : ""}${catalog.runs.length === 60 ? btn("stOlder","Older","go") : ""}</div></div>`);
   actions.stNew = () => edit(blank(), context || {});
   actions.stSample = () => edit(example(), context || {});
+  actions.stFileSample = () => edit(packSample(),{...context,map:true});
   actions.stOpen = async (el) => {
     const ref = shr(plans.find((p) => p.id === el.dataset.id));
     const { value } = await api("studio-open", ref);
@@ -161,11 +167,18 @@ function example() {
   const c = makeStep("manual", [a.id,b.id], tr("ChooseFinal"), tr("PickDraft"));
   return { ...plan, name: tr("Sample"), steps: [a,b,c] };
 }
+function packSample() {
+  const inputs = [{id:"brief", type:"text", name:tr("Manuscript")}, {id:"photo", type:"image", name:tr("Cover")}];
+  const a = makeStep("manual",["brief"],tr("EditCopy"),tr("EditCopyHint"));
+  const b = { ...makeStep("manual",["photo"],tr("PickPicture"),tr("PickPictureHint")), type:"image" };
+  const c = { ...makeStep("tool",[a.id,b.id],tr("ExportPack")), tool:"bundle", type:"file", next:"ask" };
+  return { name:tr("PackExample"),format:1,inputs,steps:[a,b,c] };
+}
 function edit(plan, options = {}) {
   ready();
   undo = null;
   const { focus, planRef, bindingsRef, bindings, target, subject, canReturn, selected, notice } = options;
-  sheet = { plan: structuredClone(plan), planRef, bindingsRef,
+  sheet = { plan: structuredClone(plan), planRef, bindingsRef, map:newMap(!!options.map),
     bindings: structuredClone(bindings || { name: tr("Local"), members: {} }),
     target, subject, canReturn, values: selected ? { [plan.inputs[0].id]: selected } : {}, limit: Math.min(20,catalog.limit),
     focus: focus || plan.steps[0]?.id || "params", tab: "Steps", notice, issues: [],
@@ -194,6 +207,7 @@ function checkpoint() {
   changed();
 }
 function highlight(id, anchor = "") {
+  sheet.map.linking = "";
   sheet.focus = id;
   draw();
   const chosen = $(".stBoard [aria-current=step]");
@@ -210,6 +224,14 @@ function errors(plan) {
       result.push({ step: step.id, input: need, code: !row ? "missing" : row.enabled ? "order" : "disabled" });
     }
     if (step.mode === "tool" && !step.needs.length) result.push({ step: step.id, code: "empty" });
+    if (step.type === "image" && !["manual","api"].includes(step.mode) || step.mode === "author" && step.type === "file")
+      result.push({step:step.id,code:"outputType"});
+    for (const id of step.needs) {
+      const row = [...plan.inputs,...plan.steps].find((r) => r.id === id);
+      if (row && step.mode !== "manual" && step.tool !== "bundle" &&
+          (row.tool === "bundle" || row.type === "image" && (step.mode !== "api" || step.type === "image")))
+        result.push({step:step.id,input:id,code:"inputType"});
+    }
     valid.add(step.id);
   }
   return result.concat(sheet.issues);
@@ -225,7 +247,7 @@ function routeLabel(row, member) {
 }
 function node(row, index, reasons) {
   const a = memberKey(row), bad = reasons.find((i) => i.step === row.id);
-  const title = row.enabled ? routeLabel(row, a) : tr("Off");
+  const title = row.enabled ? [routeLabel(row, a), typeName(row.type)].join(" · ") : tr("Off");
   const selected = row.id === sheet.focus;
   return `<li class="stNode ${row.enabled ? "" : "stMuted"}" data-mode="${row.mode}">
       <button id="stNode-${row.id}" data-act="stFocus" ${attr(row.id)}
@@ -239,8 +261,16 @@ function node(row, index, reasons) {
 function board() {
   const { plan, focus } = sheet;
   const n = plan.steps.filter((r) => r.enabled).length, warnings = errors(plan);
-  return `<section class="stBoard" aria-label="${esc(tr("Order"))}"><div class="stBoardContent">
-    <div class="stCaption">${label(tr("Order"))}<span class="sp"></span>${icon("timeline")} ${esc(tr("OneAtTime"))}</div>
+  if (sheet.map.active) return diagram({
+    view:sheet.map, plan, focus:mapFocus(), symbol,
+    footer:btn("stAppend","NewStep","plus") + (undo ? ib("stUndo",tr("Undo"),"restore") : ""),
+    describe:(row) => {
+      const bad = warnings.find((i) => i.step === row.id);
+      return { bad:bad && issueText(bad), subtitle:!row.mode ? tr(sheet.values[row.id]?"Attached":"Fill") :
+        row.enabled ? routeLabel(row,memberKey(row)) : tr("Off") };
+    },
+  });
+  return `<section class="stBoard" aria-label="${esc(tr("Order"))}">${viewSwitch(sheet.map)}<div class="stBoardContent">
     <div class="stRail"><button class="stSource" data-act="stFocus" data-id="params" id="stNode-params"
         aria-current="${focus === "params" ? "step" : "false"}">
         ${symbol("input")}<strong>${esc(tr("Inputs"))}</strong><span>${number(plan.inputs.length)}</span>
@@ -252,6 +282,25 @@ function board() {
         ? btn("stReturn","AutoReturn","send") : ""}</div></section>`;
 }
 
+function mapFocus() {
+  return sheet.focus === "params" ? sheet.inputFocus || sheet.plan.inputs[0]?.id : sheet.focus;
+}
+function flipLink(row,id) {
+  checkpoint();
+  row.needs = row.needs.includes(id) ? row.needs.filter((v) => v !== id) : [...row.needs,id];
+  draw();
+}
+function pickCard(id) {
+  const i = sheet.plan.inputs.findIndex((r) => r.id === id);
+  if (i !== -1) {
+    sheet.inputFocus = id;
+    selectStep("params");
+    $("#stValue-"+i)?.focus();
+  } else {
+    selectStep(id);
+    document.getElementById("stNode-"+id)?.focus({preventScroll:true});
+  }
+}
 function cleanMember(a) {
   if (!a) return null;
   const { connection, model, profile, profileRevision, agentProfile, budget } = a;
@@ -263,8 +312,14 @@ function picker(row, member) {
   const v = kit.keyFor(member);
   if (v && !choices.find(([id]) => id === v)) choices.push([v, l("teamMissing")]);
   return `<div class="stPick">${field(tr("Connection"),select("stConnection", [["",tr("Choose")],...choices],v))}
-    ${member ? kit.controls(member, "st", "stCatalog") +
+    ${member ? kit.controls(member, "st", "stCatalog") + capabilities(member) +
       field(tr("Budget"), input("stBudget",member.budget,"",'type="number" min="1" max="500"')) : ""}</div>`;
+}
+function capabilities(member) {
+  if (member.connection !== "api") return "";
+  const p = catalog.profiles.find((r) => r.id === member.profile && r.revision === member.profileRevision);
+  const known = (p?.model === member.model?.id && p?.features || []).map((k) => tr("Cap_"+k));
+  return hint([tr("TextFiles"), ...known].join(" · "));
 }
 function bindPicker(change, row, member, redraw) {
   const conn = $("#stConnection");
@@ -303,7 +358,8 @@ function params(valuesOnly = false) {
     plan.inputs.map((r, i) => `<div class="stParameter" data-param="${r.id}">
       ${valuesOnly ? "" : `<div class="row">${field(tr("InputName"),input("stName-"+i,r.name,"",'maxlength="100"'))}
         ${ib("stDeleteInput",tr("Remove"),"trash",attr(r.id))}</div>`}
-      ${field(tr(valuesOnly ? "Value" : "Paste") + " · " + r.name, area("stValue-"+i,values[r.id],tr("TextHint"),4))}
+      ${valuesOnly ? "" : formatField("stFormat-"+i,r)}
+      ${entry("stValue-"+i,(binary(r.type) ? typeName(r.type) : tr(valuesOnly ? "Value" : "Paste")) + " · " + r.name,r.type,values[r.id])}
       ${sheet.issues.filter((i) => i.step === r.id).map((i) => warn(issueText(i))).join("")}
     </div>`).join("") + (valuesOnly ? "" : btn("stInput","AddInput","plus"));
 }
@@ -312,9 +368,9 @@ function stepInfo(row) {
   const missing = row.needs.filter((id) => !list.some((item) => item.id === id));
   const links = [...list.filter((r) => r.id !== row.id), ...missing.map((id) => ({ id, name:tr("missing") }))];
   const why = errors(plan).filter((r) => r.step === row.id);
-  const inputs = links.map((source, i) => box("stLink" + i,source.name,row.needs.includes(source.id),
+  const inputs = links.map((source, i) => box("stLink" + i,source.name+(source.type ? " · "+typeName(source.type) : ""),row.needs.includes(source.id),
     'data-link="' + esc(source.id) + '"')).join("");
-  const gate = row.mode === "author" || !!row.accept.trim();
+  const gate = row.mode === "author" || !!row.accept.trim() || row.type === "evidence";
   return `<div class="stTop row">${label(tr("Step") + " " + counter(index+1))}<span class="sp"></span>
     ${ib("stUp", tr("Up"), "arrow", attrs + (index ? " id=stUp" : " disabled"))}
     ${ib("stDown", tr("Down"), "arrow", attrs + (index < plan.steps.length-1 ? " id=stDown" : " disabled"))}
@@ -324,8 +380,12 @@ function stepInfo(row) {
       ${box("stEnabled",tr("Enable"),row.enabled)}</div>
     ${hint(tr(row.mode+"Hint"))}
     ${assignable(row) ? picker(row, memberKey(row)) : ""}
-    ${row.mode === "tool" ? field(tr("Tool"), select("stTool", ["join","outline"].map((k)=>[k,tr(k)]),row.tool)) :
+    ${row.mode === "tool" ? field(tr("Tool"), select("stTool", ["join","outline","bundle"].map((k)=>[k,tr(k)]),row.tool)) :
       field(tr("Instruction"), area("stInstruction",row.instruction,tr("Do"),4))}
+    ${row.mode !== "tool" ? formatField("stOutputType",row) : ""}
+    ${row.mode === "api" && row.type === "image" ? hint(tr("GenerateNote")) :
+      row.type === "file" && ["agent","api"].includes(row.mode) ? hint(tr("WriteFileNote")) :
+      row.type === "evidence" ? hint(tr("ReportNote")) : ""}
     <fieldset class="stLinks"><legend>${esc(tr("Pass"))}</legend>${inputs || hint(tr("NoLinks"))}</fieldset>
     ${why.map((r) => warn(issueText(r))).join("")}
     ${field(tr("Until"), select("stGate", [["auto",tr("Auto")],["ask",tr("Ask")]],
@@ -353,6 +413,7 @@ function profilesPanel() {
 }
 
 function draw() {
+  keepUploads(sheet.values,undo?.values);
   const { plan, tab, target, focus, notice, planRef, subject } = sheet;
   const row = focused(), props = tab === "Assign" ? profilesPanel() : row ? stepInfo(row) : params();
   const top = `<div class="stHeader row">
@@ -368,7 +429,10 @@ function draw() {
   const panel = `<div class="stPropsArea">${profile}<section class="stProps">
     ${notice ? '<div class="stNote">' + icon("info") + '<span>' + esc(tr(notice)) + "</span></div>" : ""}
     ${props}</section></div>`;
-  display("edit", tr("Studio"), top + `<div class="stLayout">${board()}${panel}</div>`);
+  display("edit", tr("Studio"), top + `<div class="stLayout${sheet.map.active?" stMapped":""}">${board()}${panel}</div>`);
+  bindMap({view:sheet.map,plan,focus:mapFocus(),draw,pick:pickCard,link:(id) => {
+    if (row && row.id !== id) flipLink(row,id);
+  }});
   $("#stTitle").oninput = (e) => { plan.name = e.target.value; changed(); };
   if (tab === "Assign") {
     $("#stProfileTitle").oninput = (e) => { sheet.bindings.name = e.target.value; changed(true); };
@@ -404,13 +468,24 @@ function draw() {
       if (memberKey(row)) { delete sheet.bindings.members[row.id]; changed(true); }
       if (row.mode !== "author") row.skills = [];
       if (row.mode === "tool") {
-        row.tool = "join";
+        row.tool = row.type === "file" ? "bundle" : "join";
+        row.type = row.tool === "bundle" ? "file" : "text";
         row.instruction = "";
       } else delete row.tool;
       draw();
     };
     $("#stGate").onchange = (e) => { row.next = e.target.value; changed(); draw(); };
-    if ($("#stTool")) $("#stTool").onchange = (e) => { row.tool = e.target.value; changed(); };
+    if ($("#stTool")) $("#stTool").onchange = (e) => {
+      checkpoint();
+      row.tool = e.target.value;
+      row.type = row.tool === "bundle" ? "file" : "text";
+      draw();
+    };
+    if ($("#stOutputType")) $("#stOutputType").onchange = (e) => {
+      checkpoint();
+      row.type = e.target.value;
+      draw();
+    };
     if ($("#stInstruction")) $("#stInstruction").oninput = (e) => { row.instruction = e.target.value; changed(); };
     if ($("#stSkills")) $("#stSkills").oninput = (e) => {
       row.skills = e.target.value.split(",").map((x) => x.trim()).filter(Boolean);
@@ -418,17 +493,12 @@ function draw() {
     };
     $("#stAccept").oninput = (e) => {
       row.accept = e.target.value;
-      const gate = !!row.accept.trim() || row.mode === "author";
+      const gate = !!row.accept.trim() || row.mode === "author" || row.type === "evidence";
       $("#stGate").value = gate ? "ask" : row.next;
       $("#stGate").disabled = gate;
       changed();
     };
-    for (const control of $$("[data-link]")) control.onchange = () => {
-      checkpoint();
-      const id = control.dataset.link;
-      row.needs = control.checked ? [...row.needs, id] : row.needs.filter((v) => v !== id);
-      draw();
-    };
+    for (const control of $$("[data-link]")) control.onchange = () => flipLink(row, control.dataset.link);
     if (assignable(row)) bindPicker((m) => {
       if (m) sheet.bindings.members[row.id] = m;
       else delete sheet.bindings.members[row.id];
@@ -438,9 +508,27 @@ function draw() {
 }
 function connectInputs() {
   for (const [i, row] of sheet.plan.inputs.entries()) {
-    const name = $("#stName-" + i), value = $("#stValue-" + i);
-    if (name) name.oninput = () => { row.name = name.value; changed(); };
-    if (value) value.oninput = () => { sheet.values[row.id] = value.value; changed(false, true); };
+    const name = $("#stName-" + i), type = $("#stFormat-" + i);
+    if (name) name.oninput = () => {
+      row.name = name.value;
+      changed();
+      const card = document.getElementById("stNode-" + row.id);
+      if (card) card.querySelector("strong").textContent = row.name;
+    };
+    if (type) type.onchange = () => {
+      checkpoint();
+      if (binary(row.type) || binary(type.value)) delete sheet.values[row.id];
+      row.type = type.value;
+      sheet.inputFocus = row.id;
+      draw();
+    };
+    bindEntry("stValue-"+i,row.type,(v) => {
+      sheet.values[row.id] = v;
+      keepUploads(sheet.values,undo?.values);
+      const card = document.getElementById("stNode-" + row.id);
+      if (card?.querySelector("small")) card.querySelector("small").textContent = tr(v ? "Attached":"Fill");
+      changed(false,true);
+    });
   }
 }
 function selectStep(id) {
@@ -496,12 +584,14 @@ actions.stInput = () => {
   checkpoint();
   const rows = sheet.plan.inputs;
   rows.push({ id:"p"+uid(), type:"text", name:tr("Source") + " " + number(rows.length+1) });
+  sheet.inputFocus = rows.at(-1).id;
   draw();
   $("#stName-"+(rows.length-1))?.select();
 };
 actions.stDeleteInput = (el) => {
   checkpoint();
   sheet.plan.inputs = sheet.plan.inputs.filter((r) => r.id !== el.dataset.id);
+  if (sheet.inputFocus === el.dataset.id) sheet.inputFocus = null;
   delete sheet.values[el.dataset.id];
   draw();
 };
@@ -590,7 +680,7 @@ function recipients(proof) {
     const label = a?.label ? dest(a) : routeLabel(row, memberKey(row));
     return `<section class="stReviewRow">
       ${symbol(row.mode)}<div><strong>${counter(i+1)} · ${esc(row.name)}</strong>
-        <p>${esc(label)}</p>${a && address(a) ? hint(address(a)) : ""}
+        <p>${esc(label)} · ${esc(typeName(row.type))}</p>${a && address(a) ? hint(address(a)) : ""}
         <small>${esc(row.needs.length ? tr("Depends") + " · " + keys(row) : tr("NoLinks"))}</small>
         ${row.mode === "author" ? hint(tr("authorHint")) : ""}
         ${row.instruction ? `<details><summary>${esc(tr("Instruction"))}</summary>
@@ -604,8 +694,12 @@ function reviewInput(proof = null) {
     const reason = issues.find((v) => v.step === id);
     return button("stAmend", (id ? nameOf(id) + " · " : "") + issueText(reason), "alert", "stBad", attr(id));
   }).join("");
-  const inputSummary = sheet.plan.inputs.map((r) => `<details><summary>${esc(r.name)}</summary>
-    <pre>${esc(sheet.values[r.id])}</pre></details>`).join("");
+  const inputSummary = sheet.plan.inputs.map((r) => {
+    const targets = sheet.plan.steps.filter((step) => step.enabled && step.needs.includes(r.id)).map((s) => s.name);
+    return `<details${binary(r.type) ? " open":""}><summary>${esc(r.name)} · ${esc(typeName(r.type))}</summary>
+      ${binary(r.type) ? stagedLabel(sheet.values[r.id]) : `<pre>${esc(sheet.values[r.id])}</pre>`}
+      ${hint(targets.length ? tr("Recipients")+" · "+targets.join(", ") : tr("Unused"))}</details>`;
+  }).join("");
   display(proof ? "confirm" : "preview", tr("Review"), `<div class="stReview"><div>
     ${label(sheet.plan.name)}${targetInfo()}
     ${proof ? title(tr("InputReview")) + inputSummary +
@@ -624,7 +718,7 @@ function payload() {
   return { plan, bindings, target, values, limit, planRef: changed ? null : planRef,
     bindingsRef: changedBindings ? null : bindingsRef };
 }
-actions.stPreview = () => reviewInput();
+actions.stPreview = () => { checkUploads(); reviewInput(); };
 actions.stAmend = (el) => {
   const id = el.dataset.id;
   selectStep(sheet.plan.steps.some((r) => r.id === id) ? id : "params");
@@ -636,6 +730,7 @@ actions.stAttach = () => {
   reviewInput();
 };
 actions.stCheck = async (el) => {
+  checkUploads();
   const draft = structuredClone(payload());
   const proof = await api("studio-preview", draft);
   if (!live(el) || JSON.stringify(draft) !== JSON.stringify(payload())) return;
@@ -647,19 +742,20 @@ actions.stCheck = async (el) => {
 };
 actions.stStart = async (el) => {
   const run = await api("studio-start", { ...payload(), confirmed:true, seal:sheet.proof.seal, request:sheet.request });
-  if (live(el)) openRun(run);
+  if (live(el)) openRun(run,pendingOpen,Object.values(sheet.values).map((v) => v?.upload));
 };
-function openRun(run, epoch = pendingOpen) {
+function openRun(run, epoch = pendingOpen, consumed = []) {
   if (!live() || epoch !== pendingOpen) return;
-  ready();
+  const map = newMap(sheet?.map?.active ?? run.plan.inputs.some((r) => binary(r.type)));
+  ready(consumed);
   lastRun = run;
   sheet = null;
   const editAgain = (r) => {
     const t = state.current;
     const context = t && t.id === r.task ? contextOf(t) : {};
-    edit(r.plan, { ...context, bindings:r.bindings, planRef:r.planRef, bindingsRef:r.bindingsRef });
+    edit(r.plan, { ...context, map:map.active, bindings:r.bindings, planRef:r.planRef, bindingsRef:r.bindingsRef });
   };
-  stopWatching = watchRun(run, { display, live, tr, status, symbol, label, title, main, btn,
+  stopWatching = watchRun(run, { display, live, tr, status, symbol, label, title, main, btn, map,
     dest, address, counter, editAgain, picker, bindPicker, attr, optionsFor, cleanMember,
     changed:(r) => { lastRun = r; } });
 }

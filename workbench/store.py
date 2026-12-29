@@ -22,7 +22,7 @@ SESSION_INDEX = """CREATE TABLE IF NOT EXISTS session_owners(
 
 def schema_level(db):
     level = db.execute("PRAGMA user_version").fetchone()[0]
-    if level not in (0, 2, 3, 4, 5, 6, 7, 8, 9):
+    if level not in (0, 2, 3, 4, 5, 6, 7, 8, 9, 10):
         raise Block("Нужна служба, совместимая с версией профиля")
     return level
 
@@ -279,6 +279,8 @@ class Store:
                     "INSERT OR REPLACE INTO settings VALUES (?,?)",
                     (key, json.dumps(value)),
                 )
+                if key == "apiModels" and any(v.get("features") for v in value.values()):
+                    require_version(self.db, 10)
                 if key == "workspace":
                     require_version(self.db, profile_version(value.get("connectionId")))
                 self.notify()

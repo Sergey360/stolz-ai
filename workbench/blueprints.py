@@ -3,16 +3,16 @@
 import json
 import re
 
-from . import api_profiles, api_steps, conversation, operations, profile, providers, teams
+from . import api_profiles, api_steps, conversation, materials, operations, profile, providers, teams
 from .paths import Block, clean, digest
 from .store import compact
 
 MODES = ("manual", "author", "api", "agent", "tool")
-TYPES = ("text",)
-TOOLS = ("join", "outline")
+TYPES = materials.TYPES
+TOOLS = tuple(materials.TOOLS)
 MAX_INPUTS = 16
 MAX_STEPS = 64
-MAX_TEXT = 32000
+MAX_TEXT = materials.MAX_TEXT
 STALE = "Сценарий изменился. Откройте актуальную версию."
 PROJECT = "Откройте сценарий из задачи с завершённым ходом автора."
 POSITION = "Проверьте порядок и связи шагов."
@@ -125,6 +125,7 @@ def issues(plan):
             result.append(dict(step=step["id"], code="empty"))
         if step["mode"] in ("api", "agent", "author") and not step["instruction"]:
             result.append(dict(step=step["id"], code="instruction"))
+        result.extend(materials.format_issues(step, [rows[n] for n in step["needs"] if n in rows]))
         active.add(step["id"])
     if not any(s["enabled"] for s in plan["steps"]):
         result.append(dict(step="", code="steps"))
@@ -261,5 +262,13 @@ def resolve(app, task, step, member, limits):
     elif not task:
         providers.checked_profile(teams.adapter_data(member), limits)
     assignment = teams.resolve(app, member, "documentation", paths)
+    if mode == "api":
+        features = row.get("features", []) if assignment["model"]["id"] == row["model"] else []
+        if step["type"] == "image":
+            if "generate" not in features or assignment["model"].get("effort"):
+                raise Block("Для создания изображения выберите модель с Images API без уровня рассуждения.")
+            assignment["protocol"] = "images"
+        if features:
+            assignment["features"] = features
     assignment["inputs"] = list(step["needs"])
     return assignment

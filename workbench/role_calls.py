@@ -1,4 +1,4 @@
-"""Independent, text-only roles. A worker runs at most one role at a time."""
+"""Independent roles and studio requests. One worker runs one role at a time."""
 
 import time
 import uuid
@@ -73,10 +73,19 @@ def text_call(app, a, prompt, check, timeout, claim, *, token=None, content=None
             profiles = service.profiles
             row = profiles.get(a["profile"], a["profileRevision"])
             model = a["model"]
-            body = api_transport.payload(row["protocol"], model["id"], model.get("effort", ""),
-                                         "Выполни указанную текстовую задачу без вызова инструментов.", prompt)
-            if content is not None:
-                content(body)
+            protocol = a.get("protocol", row["protocol"])
+            if protocol == "images":
+                if ("generate" not in row.get("features", []) or model["id"] != row["model"]
+                        or model.get("effort") or content):
+                    raise Block(MISMATCH)
+                body = dict(model=model["id"], prompt=prompt, n=1)
+            else:
+                if protocol != row["protocol"]:
+                    raise Block(MISMATCH)
+                body = api_transport.payload(protocol, model["id"], model.get("effort", ""),
+                                             "Выполни указанную задачу без вызова инструментов.", prompt)
+                if content is not None:
+                    content(body)
             if profiles.contains_key(body):
                 raise Block("Уберите ключ из передаваемых материалов.")
             profiles.credential(row)
@@ -92,10 +101,13 @@ def text_call(app, a, prompt, check, timeout, claim, *, token=None, content=None
                 claim(None)
                 return secret
         try:
-            response = call.request(row["base"], row["protocol"], body, authorize, seconds=timeout)
-            result = response["text"]
+            options = {"attachments": True} if content else {}
+            response = call.request(row["base"], protocol, body, authorize, seconds=timeout, **options)
+            result = response["image" if protocol == "images" else "text"]
             actual = {key: response[src] for key, src in (
                 ("id", "reportedModel"), ("effort", "reportedEffort")) if response.get(src)}
+            if token.startswith("studio_") and call.usage and not profiles.contains_key(call.usage):
+                actual["usage"] = call.usage
         except api_transport.Refused as exc:
             if exc.code in ("server", "network"):
                 raise Block(UNKNOWN) from None
@@ -107,7 +119,8 @@ def text_call(app, a, prompt, check, timeout, claim, *, token=None, content=None
     check()
     if app.api_steps.profiles.contains_key(result):
         raise Block("Ответ содержит закрытые данные.")
-    return clean(result, 32000), actual
+    return (result if isinstance(result, bytes) and a.get("protocol") == "images"
+            else clean(result, 32000)), actual
 
 
 def attempt(app, task, role, prompt, check, timeout, *, before=None, after=None):

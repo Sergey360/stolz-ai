@@ -45,6 +45,8 @@ class Handler(BaseHTTPRequestHandler):
         result = response if isinstance(response, bytes) else json.dumps(response).encode()
         self.send_response(srv.code)
         self.send_header("Content-Type", "application/json")
+        for price in getattr(srv, "prices", []):
+            self.send_header("x-litellm-response-cost", price)
         if srv.redirect:
             self.send_header("Location", srv.redirect)
         self.send_header("Content-Length", str(len(result) + srv.extra))

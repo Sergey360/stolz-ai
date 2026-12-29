@@ -6,6 +6,7 @@ import threading
 import time
 
 from . import api_steps, blueprints as bp, profile, scenario_calls as calls, scenario_store as repo, teams
+from . import material_transfer, materials as mat, scenario_versions, studio_files
 from .paths import Block, clean, digest
 
 BUSY = "В задаче уже есть незавершённый сценарий."
@@ -50,11 +51,22 @@ def preview(app, data):
     if not isinstance(inputs, dict) or set(inputs) - keys:
         raise Block("Проверьте параметры запуска.")
     repo.safe(app, inputs)
+    files = {}
     for row in plan["inputs"]:
         try:
-            clean(inputs.get(row["id"]), bp.MAX_TEXT)
+            value = studio_files.owner_value(app, row["type"], inputs.get(row["id"]))
+            files[row["id"]] = dict(**value.meta, size=len(value.data))
         except Block as exc:
             errors.append(dict(step=row["id"], code="value", reason=str(exc)))
+    if not errors:
+        available = {r["id"]: r for r in plan["inputs"] + plan["steps"]}
+        for ident, row in rows.items():
+            entry = assignments[ident]
+            errors.extend(mat.format_issues(row, [available[k] for k in row["needs"]], entry.get("features", [])))
+            try:
+                material_transfer.check(row, entry, [files[k] for k in row["needs"] if k in files])
+            except Block as exc:
+                errors.append(dict(step=ident, code="inputType", reason=str(exc)))
     if errors:
         return None, dict(issues=errors)
     db = app.store.db
@@ -63,7 +75,7 @@ def preview(app, data):
                   policy=stamp, limit=limit, owner=bp.owner(target), task=target["id"] if target else None)
     proof = seal([config, inputs, app.store.epoch])
     recipients = {k: teams.presentation(v) for k, v in assignments.items()}
-    return config, dict(issues=[], recipients=recipients, seal=proof, calls=total, limit=limit)
+    return config, dict(issues=[], recipients=recipients, seal=proof, calls=total, limit=limit, inputs=files)
 
 
 def start(app, data):
@@ -86,9 +98,11 @@ def start(app, data):
     run = dict(**config, id=request, rev=0, seal=proof["seal"], requestBody=seal(data),
                recipients=proof["recipients"], attempts=[], materials={}, selected={}, feedback={}, pendingApproval={},
                pause=False, calls=0)
-    inputs = [repo.text_material(run, k, v, {}, "owner") for k, v in data["values"].items()]
+    inputs = [repo.attach(run, row["id"], studio_files.owner_value(
+        app, row["type"], data["values"][row["id"]]), {}, "owner") for row in run["plan"]["inputs"]]
     repo.advance(run)
     repo.save(app, run, inputs)
+    studio_files.release(app, data["values"].values())
     return repo.describe(run)
 
 
@@ -108,6 +122,7 @@ def fail(app, run, exc):
 
 
 def recover(app):
+    app.staging = {}
     db = app.store.db
     repo.initialize(db)
     rows = db.execute("SELECT id FROM scenario_runs WHERE state IN ('intent','sending')").fetchall()
@@ -139,6 +154,7 @@ def execute(app, run, row, item, limits, slot):
 def dispatch(app, threads):
     """Called under the same mutex as Engine._reserve. At most one step per run per pass."""
     db = app.store.db
+    studio_files.expire(app)
     pending = db.execute(
         "SELECT id,task,state FROM scenario_runs WHERE state IN ('ready','author') ORDER BY changed"
     ).fetchall()
@@ -191,6 +207,7 @@ def reassign(app, run, data):
     binding = bp.bindings(dict(name="run", members={ident: data["member"]}))["members"][ident]
     repo.safe(app, binding)
     a = bp.resolve(app, task, row, binding, limits)
+    material_transfer.check(row, a, [run["materials"][v] for v in repo.selected(run, row).values()])
     proof = seal([run["id"], run["rev"], a])
     if data.get("action") == "choice":
         return dict(recipient=teams.presentation(a), seal=proof)
@@ -209,7 +226,14 @@ def control(app, data):
         raise Block(repo.CHANGED)
     action, state = data["action"], run["state"]
     additions = []
-    if action == "pause" and state in ("ready", "author", "sending", "intent"):
+    if (action in ("select", "replace", "return") and state == "done" and run["task"]
+            and app.store.db.execute(
+                "SELECT 1 FROM scenario_runs WHERE task=? AND state NOT IN ('done','stopped') LIMIT 1",
+                (run["task"],)).fetchone()):
+        raise Block(BUSY)
+    if action in ("replace", "select", "access"):
+        additions = scenario_versions.revise(app, run, data)
+    elif action == "pause" and state in ("ready", "author", "sending", "intent"):
         if state == "ready":
             run["state"] = "paused"
         else:
@@ -231,14 +255,22 @@ def control(app, data):
         _, _, row, a, uses = calls.ready(app, run)
         if row["mode"] != "manual":
             raise Block(repo.CHANGED)
-        repo.safe(app, data["value"])
         item = calls.attempt(run, row, a, uses)
-        additions.append(repo.accept(run, row, item, data["value"]))
+        if "chosen" in data:
+            ref = data["chosen"]
+            if ref not in uses.values() or "value" in data:
+                raise Block(repo.CHANGED)
+            meta = run["materials"][ref]
+            if meta["type"] != row["type"]:
+                raise Block(mat.INVALID)
+            attrs = {k: meta[k] for k in ("name", "mime", "type", "width", "height") if k in meta}
+            value = mat.Value(repo.load_material(app.store.db, run, ref), attrs)
+            studio_files.safe(app, value)
+            item["chosen"] = ref
+        else:
+            value = studio_files.owner_value(app, row["type"], data["value"])
+        additions.append(repo.accept(run, row, item, value))
     elif action == "return" and state in ("approval", "paused", "done", "blocked", "waiting"):
-        if state == "done" and run["task"] and app.store.db.execute(
-                "SELECT 1 FROM scenario_runs WHERE task=? AND state NOT IN ('done','stopped') LIMIT 1",
-                (run["task"],)).fetchone():
-            raise Block(BUSY)
         row = repo.current(run, data["step"])
         ident = row["id"]
         ref = run["selected"].get(ident)
@@ -266,11 +298,17 @@ def control(app, data):
         repo.safe(app, item["resolution"])
         if item["mode"] == "author":
             run.update(state="stopped", reason="")
+        elif item.get("superseded"):
+            if data.get("value"):
+                raise Block(repo.CHANGED)
+            item["state"] = "reconciled"
+            repo.advance(run, hold=True)
         elif data.get("value"):
             task, limits = calls.live(app, run)
             calls.sources(app, run, item["uses"], task, limits)
-            repo.safe(app, data["value"])
-            additions.append(repo.accept(run, repo.current(run), item, data["value"]))
+            row = repo.current(run)
+            value = studio_files.owner_value(app, row["type"], data["value"])
+            additions.append(repo.accept(run, row, item, value))
             run["pendingApproval"][item["step"]] = item["result"]
             run.update(state="approval", step=item["step"], reason="")
         else:
@@ -279,6 +317,8 @@ def control(app, data):
     else:
         raise Block(repo.CHANGED)
     repo.save(app, run, additions)
+    if additions:
+        studio_files.release(app, [data.get("value")])
     return repo.describe(run)
 
 
@@ -286,6 +326,12 @@ def handle(app, method, data):
     with app.store.mutex:
         app.authorize()
         db = app.store.db
+        if method == "studio-part":
+            bp.authority(app, None)
+            return studio_files.part(app, data)
+        if method == "studio-release":
+            studio_files.release(app, [data])
+            return dict(ok=True)
         if method == "studio-list":
             return dict(library=repo.library(db), runs=repo.recent(db, data.get("task"), offset=data.get("offset", 0)),
                         limit=profile.policy(app.home)[0]["maxSteps"])
@@ -308,7 +354,7 @@ def handle(app, method, data):
             return repo.describe(run)
         if method == "studio-value":
             run = repo.read(db, data["id"])
-            return dict(text=repo.load_material(db, run, data["ref"]).decode())
+            return studio_files.payload(db, run, data)
         if method == "studio-control":
             return control(app, data)
         raise Block("Неизвестное действие сценария.")

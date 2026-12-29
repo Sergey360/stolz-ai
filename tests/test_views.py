@@ -269,6 +269,41 @@ class Decisions(WindowsCase):
             )
 
 
+class RefusedPost(unittest.TestCase):
+    def test_denial_precedes_bounded_discard(self):
+        from http.client import HTTPMessage
+        from io import BytesIO
+        from unittest.mock import Mock, patch
+
+        from workbench.server import Handler
+        for lengths, chunked, elapsed, consumed in (
+            (["2"], False, 0.0, 2),
+            (["2"], False, 0.2, 0),
+            (["2", "2"], False, 0.0, 0),
+            (["2"], True, 0.0, 0),
+            (["800001"], False, 0.0, 0),
+            (["invalid"], False, 0.0, 0),
+            ([], False, 0.0, 0),
+        ):
+            with self.subTest(lengths=lengths, chunked=chunked, elapsed=elapsed):
+                handler = object.__new__(Handler)
+                handler.headers = HTTPMessage()
+                for size in lengths:
+                    handler.headers["Content-Length"] = size
+                if chunked:
+                    handler.headers["Transfer-Encoding"] = "chunked"
+                handler.connection = Mock()
+                handler.rfile = BytesIO(b"{}extra")
+                replies = []
+                handler.send = lambda code, *_: replies.append((code, handler.rfile.tell()))
+                with patch("workbench.server.time") as clock:
+                    clock.monotonic.side_effect = [1.0, 1.0 + elapsed]
+                    handler.deny_unread()
+                self.assertEqual(replies, [(403, 0)])
+                self.assertTrue(handler.close_connection)
+                self.assertEqual(handler.rfile.tell(), consumed)
+
+
 class Exchange(WindowsCase):
     def setUp(self):
         super().setUp()

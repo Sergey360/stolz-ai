@@ -3315,3 +3315,226 @@ body:has(#formTop .promptBox) #shortcutOffer:not([hidden]) {
     border-radius: 14px;
   }
 }
+
+/* The map and the list share step selection and order. The canvas scrolls independently. */
+.stViews {
+  min-height: 58px;
+  padding: 10px clamp(14px, 2cqi, 25px);
+  gap: 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--soft);
+  flex-wrap: wrap;
+  flex: none;
+}
+.stViews > button, .stMapFooter button, .stChanges button, .stAttachment button { font-size: 13px; }
+.stSegment {
+  padding: 3px;
+  background: color-mix(in srgb, var(--line) 75%, var(--bg));
+  border-radius: 10px;
+  gap: 0;
+}
+.stSegment button { min-height: 29px; padding: 4px 11px; font-size: 13px; font-weight: 580; color: var(--muted); }
+.stSegment button[aria-pressed=true] {
+  background: var(--bg);
+  color: var(--green);
+  box-shadow: 0 1px 3px #162c2124;
+  border-radius: 8px;
+}
+.stViews .ico, .stMapFooter .ico { --sz: 16px; }
+.stSequence { color: var(--muted); font-size: 13px; }
+.stLayout.stMapped { grid-template-columns: minmax(0, 1.37fr) minmax(410px, 1fr); }
+.stMapped .stBoard { min-height: 0; overflow: hidden; }
+.stGraph {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background: radial-gradient(circle, color-mix(in srgb,var(--muted) 32%, transparent) .82px, transparent .94px)
+              center / 18px 18px, var(--soft);
+}
+.stGraph .stLinkHint { font-size: 13px; padding: 10px var(--st-inset); color: var(--green); background: var(--mint); }
+.stGraph .stMapScroller {
+  overflow: auto;
+  overscroll-behavior: contain;
+  flex: 1;
+  scrollbar-width: thin;
+  min-height: 0;
+  position: relative;
+}
+.stMapFrame { margin-inline: auto; overflow: clip; }
+.stMapSpace { position: relative; transform-origin: 0 0; }
+.stMapEdges { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.stMapEdges path {
+  stroke: color-mix(in srgb,var(--muted) 47%,var(--line));
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+.stMapEdges path.stEdgeLit { stroke: var(--ring); stroke-width: 2.45; }
+.stMapEdges path.stEdgeBad { stroke: var(--warn); stroke-dasharray: 6 6; }
+.stGraph .stCard {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: stretch;
+  gap: 3px;
+  text-align: left;
+  border: 1.5px solid var(--edge);
+  background: var(--bg);
+  border-radius: 15px;
+  box-shadow: 0 2px 3px #152b2210, 0 5px 12px -10px #152b2221;
+  padding: 10px 15px 12px;
+  white-space: normal;
+  color: var(--text);
+  transition: border-color .14s, box-shadow .14s, background-color .14s;
+}
+.stGraph .stCard.stMapInput {
+  background: color-mix(in srgb, var(--bg) 93%, var(--st-blue));
+  border-radius: 24px;
+}
+.stGraph .stCard[data-on=false] { border-style: dashed; color: var(--muted); }
+.stGraph .stCard:hover:not(:disabled) { border-color: var(--ring); box-shadow: var(--shadow); }
+.stGraph .stCard[aria-current=step], .stGraph .stCard[aria-pressed=true] {
+  opacity: 1;
+  border-color: var(--ring);
+  box-shadow: 0 0 0 3px color-mix(in srgb,var(--ring) 15%, transparent), 0 6px 12px -9px var(--ring);
+  background: color-mix(in srgb,var(--bg) 88%,var(--mint));
+}
+.stMapMeta { font-size: 12.5px; font-weight: 550; color: var(--muted); gap: 7px; margin-bottom: 2px; }
+.stMapMeta > .ico { --sz: 16px; color: var(--green); }
+.stMapMeta .stGlyph { width: 24px; height: 24px; border-radius: 7px; --sz: 15px; }
+.stMapId { font-weight: 600; color: var(--green); }
+.stGraph .stCard:not(.stMapInput) .stMapId, .stMapBadge { font-family: var(--mono); }
+.stMapBadge { color: var(--green); background: var(--mint); border-radius: 6px; padding-inline: 5px; font-size: 12px; }
+.stGraph .stCard strong { font-size: 15px; line-height: 1.4; font-weight: 640; }
+.stGraph .stCard small { color: var(--muted); font-size: 13px; line-height: 1.25; }
+.stGraph .stCard.stMapError { border-color: var(--warn); }
+.stGraph .stMapError :is(small,.stMapMeta > .ico) { color: var(--warn); }
+.stCard[data-source=true]::before, .stCard[data-target=true]::after {
+  content: "";
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  left: calc(50% - 5.5px);
+  border-radius: 50%;
+  border: 1.5px solid var(--ring);
+  background: var(--bg);
+}
+.stCard[data-source=true]::before { top: -6px; }
+.stCard[data-target=true]::after { bottom: -6px; background: var(--ring); }
+.stMapFooter { border-top: 1px solid var(--line); padding: 10px 20px; gap: 5px; background: var(--soft); flex: none; }
+.stZoom { gap: 2px; }
+.stZoom button { min-width: 30px; min-height: 30px; font-size: 19px; }
+.stZoom output { font: 12px var(--mono); color: var(--muted); width: 46px; text-align: center; }
+.stZoom [data-z="0"] { margin-left: 6px; border-left: 1px solid var(--edge); }
+.stRunInputs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.stRunInputs button {
+  background: var(--bg);
+  max-width: 100%;
+  border-radius: 9px;
+  border: 1px solid var(--edge);
+  color: var(--muted);
+  font-size: 13px;
+}
+.stRunInputs button[aria-current=step] { background: var(--mint); color: var(--green); border-color: var(--ring); }
+
+.stUpload { margin: 0 0 18px; font-size: 13px; font-weight: 570; }
+.stUpload .stDrop {
+  display: flex;
+  padding: 18px;
+  min-height: 65px;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 8px;
+  border: 1px dashed color-mix(in srgb,var(--ring) 60%,var(--line));
+  border-radius: 12px;
+  color: var(--green);
+  cursor: pointer;
+  position: relative;
+  background: color-mix(in srgb,var(--mint) 37%,var(--bg));
+}
+.stDrop:hover, .stUpload .stDrop.stHover { background: var(--mint); }
+.stUpload .stDrop input { position: absolute; width: 1px; height: 1px; opacity: 0; padding: 0; }
+.stDrop:focus-within { outline: 2px solid var(--ring); outline-offset: 3px; }
+.stUpload[aria-busy] .stDrop { opacity: .65; }
+.stUploadProgress { font: 13px var(--mono); color: var(--green); }
+.stUpload .small { font-weight: 400; }
+.stFileLabel {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  text-align: left;
+  min-width: 0;
+  margin: 10px 0;
+}
+.stFileLabel .ico { --sz: 21px; flex: none; color: var(--green); }
+.stFileLabel > span { min-width: 0; }
+.stFileLabel b, .stFileLabel small { display: block; font-size: 14px; }
+.stFileLabel small { font-size: 13px; font-weight: 400; color: var(--muted); line-height: 1.5; }
+.stPreviewImage {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  max-height: 265px;
+  object-fit: contain;
+  border-radius: 10px;
+  margin: 10px auto;
+  box-shadow: 0 0 0 1px var(--line);
+}
+.stAttachment { padding: 3px 14px 12px; margin-block: 10px; background: var(--soft); border-radius: 12px; }
+.stData { font: 13px/1.53 var(--mono); }
+.stOrigin, .stChanges .stAccess, .stAccess, .stVersions button { font-size: 13px; color: var(--muted); }
+.stOrigin { margin: 3px 0 8px; }
+.stChanges { margin-top: 8px; gap: 6px; }
+.stChanges .stAccess { margin-left: auto; }
+.stVersions { margin-top: 16px; }
+.stVersions h4 { margin: 0; font-size: 14px; }
+.stVersionList { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.stVersions .stVersionList button { border: 1px solid var(--edge); max-width: 100%; white-space: normal; }
+.stVersionList [aria-pressed=true] { border-color: var(--ring); background: var(--mint); color: var(--green); }
+.stCompare { margin-top: 12px; padding: 14px; border: 1px solid var(--edge); border-radius: 12px; }
+#stActions:not(:empty) { margin-top: 20px; }
+.stChanged:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 9px var(--st-inset);
+  color:var(--warn); background:var(--warnbg); font-size:14px; }
+.stMaterialList > details { margin-top: 8px; }
+.stMaterialList summary { font-size: 14px; }
+.stMaterialList .row button { white-space: normal; font-size: 13px; }
+#apiFeatures { margin-block: 12px; }
+#apiFeatures .choice { margin: 8px 0; }
+@container studio (max-width: 900px) {
+  .stLayout.stMapped { grid-template-columns: minmax(0, 1fr) minmax(340px, 1fr); }
+  .stMapFooter { padding-inline: 10px; }
+  .stGraph .stViews { gap: 5px; }
+  .stGraph .stViews > button { padding-inline: 8px; }
+}
+@container studio (max-width: 700px) {
+  .stGraph .stMapScroller { flex: auto; height: clamp(210px, 38vh, 390px); }
+  .stGraph .stViews, .stMapFooter { padding: 8px 10px; }
+  .stSegment button { padding-inline: 8px; }
+  .stGraph .stViews .ico { display: none; }
+  .stChanges .stAccess { margin: 0; }
+  .stResult .row button, .stRunInputs button, .stMapFooter button, .stActions button { white-space: normal; }
+  .stFileLabel b, .stFileLabel small, .stRunInputs button { overflow-wrap: anywhere; }
+}
+
+.stMapBadge, .stMapId, .stMapMeta > .ico { flex: none; white-space: nowrap; }
+.stMapMeta { gap: 5px; }
+.stMapMeta .cut { font-size: 12px; }
+.stGraph .stCard[data-target=true]::after, .stGraph .stCard[data-source=true]::before { box-sizing: content-box; }
+.stPreviewImage[data-value]:not([data-ready]) { visibility: hidden; }
+.stSlide { --split: 50%; min-width: 0; margin: 14px 0; }
+.stOverlay { display: grid; position: relative; overflow: hidden; border-radius: 12px; background: var(--soft); }
+.stSlide .stPreviewImage {
+  grid-area: 1/1; margin: 0; border-radius: 0; width: 100%; max-height: 260px; object-fit: contain; box-shadow: none;
+}
+.stOverlay img:nth-child(2) { clip-path: inset(0 calc(100% - var(--split)) 0 0); }
+.stDivider { position: absolute; width: 2px; left: var(--split); inset-block: 0; background: white; box-shadow: 0 0 8px #0005; }
+.stSlide figcaption { margin-top: 8px; font-size: 12px; color: var(--muted); gap: 10px; }
+.stSlide input[type=range] { width: auto; min-width: 30px; flex: 1; accent-color: var(--green); }
+.stPair { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(150px,100%),1fr)); gap: 10px; }
+.stPair > div { min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.stPair .stOutput { margin: 5px 0; }
+.stPair .stAttachment { padding-inline: 8px; }
+.stPair .stAttachment .stPreviewImage { max-height: 180px; }

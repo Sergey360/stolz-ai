@@ -6,6 +6,7 @@ import re
 import uuid
 
 from . import api_transport as transport
+from .materials import FEATURES
 from .paths import Block, clean, identity
 from .preferences import describe, project_key
 from .profile import policy, project
@@ -68,6 +69,8 @@ class Profiles:
         for row in self.read().values():
             if row["auth"] == "env":
                 values.append(self.variables.get(row["variable"]))
+        if isinstance(data, bytes):
+            return any(isinstance(v, str) and v and v.encode() in data for v in values)
         text = json.dumps(data, ensure_ascii=False)
         return any(isinstance(v, str) and v and v in text for v in values)
 
@@ -130,6 +133,10 @@ class Profiles:
             allowed(limits, base, folder["root"])
             roots[folder["key"]] = folder["root"]
         model = transport.identifier(data["model"]) if data.get("model", "") != "" else ""
+        features = data.get("features", [])
+        if (not isinstance(features, list) or len(features) > len(FEATURES)
+                or any(k not in FEATURES for k in features) or features and not model):
+            raise Block("Укажите модель и проверьте форматы подключения.")
         efforts = data.get("efforts", [])
         if not isinstance(efforts, list) or len(efforts) > 24 or (efforts and not model):
             raise Block("Проверьте список уровней рассуждения.")
@@ -153,6 +160,8 @@ class Profiles:
         row = dict(id=key, revision=old["revision"] + 1 if old else 1, name=name, base=base,
                    auth=auth, variable=variable, protocol=protocol, model=model, efforts=efforts,
                    effort=effort, projects=roots, standalone=data.get("standalone") is True)
+        if features:
+            row["features"] = sorted(set(features))
         value = supplied if auth == "memory" else self.variables.get(variable) if auth == "env" else None
         if self.contains_key(row, value):
             raise Block("Уберите ключ из полей подключения.")

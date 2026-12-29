@@ -5,10 +5,11 @@ import time
 import uuid
 
 from . import blueprints as bp
-from .paths import Block, clean
+from . import materials as mat
+from .paths import Block
 from .store import compact, require_version
 
-VERSION = 9
+VERSION = 10
 END = ("done", "stopped")
 CHANGED = "Запуск изменился в другом окне. Обновите его перед действием."
 UNCLEAR = "У шага нет подтверждённого ответа. Сверьте результат у получателя."
@@ -140,7 +141,7 @@ def receipts(db, task):
 def load_material(db, run, ref):
     row = db.execute("SELECT payload FROM scenario_materials WHERE run=? AND ref=?",
                      (run["id"], ref)).fetchone()
-    if not row:
+    if not row or len(row[0]) != run["materials"][ref]["size"]:
         raise Block("Выбранная версия недоступна.")
     return row[0]
 
@@ -152,7 +153,8 @@ def describe(run, *, compact_view=False):
     result["name"] = run["plan"]["name"]
     if not compact_view:
         result.update(plan=run["plan"], bindings=run["bindings"], materials=run["materials"],
-                      recipients=run["recipients"], attempts=run["attempts"], feedback=run["feedback"])
+                      recipients=run["recipients"], attempts=run["attempts"], feedback=run["feedback"],
+                      changes=run.get("changes", []))
     return result
 
 
@@ -208,20 +210,17 @@ def invalidate(run):
     run["pendingApproval"] = {k: v for k, v in run["pendingApproval"].items() if run["selected"].get(k) == v}
 
 
-def attach(run, ident, payload, uses, source, **metadata):
-    if len(run["materials"]) >= 300:
-        raise Block("Сохраните сценарий и начните новый запуск.")
+def attach(run, ident, value, uses, source):
+    if (len(run["materials"]) >= 300
+            or sum(m["size"] for m in run["materials"].values()) + len(value.data) > mat.MAX_RUN):
+        raise Block("Достигнут лимит материалов запуска. Начните новый запуск.")
     ref = uuid.uuid4().hex
     number = 1 + sum(m["origin"] == ident for m in run["materials"].values())
     run["materials"][ref] = dict(origin=ident, version=number, uses=uses, by=source, at=time.time(),
-                                  size=len(payload), type="text", **metadata)
+                                  size=len(value.data), **value.meta)
     run["selected"][ident] = ref
     invalidate(run)
-    return ref, payload
-
-
-def text_material(run, ident, value, uses, source):
-    return attach(run, ident, clean(value, bp.MAX_TEXT).encode(), uses, source)
+    return ref, value.data
 
 
 def advance(run, *, hold=False):
@@ -237,14 +236,21 @@ def advance(run, *, hold=False):
         run.update(state="done", pause=False, reason="", step="")
 
 
+def requires_approval(row):
+    return row["next"] == "ask" or bool(row["accept"]) or row["mode"] == "author" or row["type"] == "evidence"
+
+
 def accept(run, row, attempt, payload, actual=None):
     if attempt["uses"] != selected(run, row):
         raise Block(CHANGED)
-    addition = text_material(run, row["id"], payload, attempt["uses"], attempt["id"])
+    value = payload if isinstance(payload, mat.Value) else mat.generated(row["type"], payload)
+    if value.meta["type"] != row["type"]:
+        raise Block(mat.OUTPUT)
+    addition = attach(run, row["id"], value, attempt["uses"], attempt["id"])
     attempt.update(state="received", result=addition[0], actual=actual or {}, finished=time.time())
     run["feedback"].pop(row["id"], None)
     # The author may have read the project. Its answer needs the owner's explicit release.
-    if row["next"] == "ask" or row["accept"] or row["mode"] == "author":
+    if requires_approval(row):
         run["pendingApproval"][row["id"]] = addition[0]
         run.update(state="approval", pause=False, reason="", step=row["id"])
     else:

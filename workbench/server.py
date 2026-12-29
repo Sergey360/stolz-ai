@@ -42,6 +42,9 @@ PUBLIC = {
             "teams",
             "studio",
             "studio-run",
+            "studio-map",
+            "studio-history",
+            "studio-materials",
             "views",
             "open-view",
             "widgets",
@@ -484,7 +487,7 @@ class Handler(BaseHTTPRequestHandler):
              + self.server.origin + "/_stolz/open")
             if launcher else
             "default-src 'self'; frame-ancestors 'none'; "
-            "object-src 'none'; form-action 'none'; base-uri 'none'; connect-src 'self'",
+            "object-src 'none'; form-action 'none'; base-uri 'none'; connect-src 'self'; img-src 'self' blob:",
         )
         self.end_headers()
         self.wfile.write(body)
@@ -517,6 +520,35 @@ class Handler(BaseHTTPRequestHandler):
             200, files("workbench").joinpath("static", name).read_bytes(), mime
         )
 
+    def deny_unread(self, body=b"{}", mime="application/json"):
+        # Reply before touching the untrusted body. On Windows, closing while
+        # the client still sends its POST can reset the socket and lose the 403.
+        self.close_connection = True
+        self.send(403, body, mime)
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            "Transfer-Encoding" in self.headers
+            or len(lengths) != 1
+            or not re.fullmatch(r"[0-9]{1,6}", lengths[0])
+        ):
+            return
+        remaining = int(lengths[0])
+        if remaining > 800000:
+            return
+        deadline = time.monotonic() + 0.1
+        try:
+            while remaining:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+                self.connection.settimeout(timeout)
+                chunk = self.rfile.read1(min(remaining, 16384))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass  # The response was already sent. Never interpret or retry.
+
     def begin_window(self):
         failure = (
             '<!doctype html><meta charset="utf-8"><title>Stolz AI</title>'
@@ -537,7 +569,7 @@ class Handler(BaseHTTPRequestHandler):
             or "Transfer-Encoding" in self.headers
             or "Authorization" in self.headers
         ):
-            return self.send(403, failure, "text/html")
+            return self.deny_unread(failure, "text/html")
         fields = re.fullmatch(rb"attempt=([0-9a-f]{32})&ticket=([A-Za-z0-9_-]{43})", self.rfile.read(int(size)))
         if not fields:
             return self.send(403, failure, "text/html")
@@ -564,11 +596,11 @@ class Handler(BaseHTTPRequestHandler):
         ) and (
             not hasattr(self, "window_until") or "Origin" in self.headers
         ):
-            return self.send(403, b"{}")
+            return self.deny_unread()
         if hasattr(self, "window_until"):
             self.close_connection = True
             if time.monotonic() > self.window_until:
-                return self.send(403, b"{}")
+                return self.deny_unread()
         method = self.path[5:]
         auth = self.headers.get("Authorization", "")
         token = auth[7:] if re.fullmatch("Bearer [a-zA-Z0-9_-]{43}", auth) else ""
@@ -587,7 +619,7 @@ class Handler(BaseHTTPRequestHandler):
                 or self.server.windows.authorized(token)
             )
         ):
-            return self.send(403, b"{}")
+            return self.deny_unread()
         try:
             size = int(self.headers.get("Content-Length", "-1"))
             if (
