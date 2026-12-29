@@ -1,4 +1,4 @@
-# Проверка Stolz AI 2.7.0 на Windows
+# Проверка Stolz AI 2.8.0 на Windows
 
 Подготовь на Windows 11 x64 отдельную установку для приёмки. Выполни локальные проверки, открой приложение и передай его пользователю. Живой тест GigaCode и приёмку ведёт пользователь. Выполняй разделы 3–5 вместе с ним по его команде. Работай под его обычной учётной записью, только на синтетических данных. Если что-то запрещено политикой, зафиксируй этап и останови зависимые проверки.
 
@@ -21,13 +21,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Git недоступен' }
 if (Get-Command gigacode -ErrorAction SilentlyContinue) { gigacode --version }
 if (Get-Command openspec -ErrorAction SilentlyContinue) { openspec --version }
 $file = 'GigaAISDLC-windows-x64.zip'
-$dest = Join-Path $env:LOCALAPPDATA 'Programs\GigaAISDLC-2.7.0'
+$dest = Join-Path $env:LOCALAPPDATA 'Programs\GigaAISDLC-2.8.0'
 if (Test-Path -LiteralPath $dest) { throw 'Папка уже существует. Проверьте прежнюю установку, ничего не перезаписывайте' }
 Expand-Archive -LiteralPath $file -DestinationPath $dest
 Set-Location -LiteralPath (Join-Path $dest 'GigaAISDLC')
 $aw = Join-Path (Get-Location).Path 'stolz.cmd'
 $version = & $aw --version
-if ($LASTEXITCODE -ne 0 -or $version -ne '2.7.0') { throw 'Не подтверждена версия' }
+if ($LASTEXITCODE -ne 0 -or $version -ne '2.8.0') { throw 'Не подтверждена версия' }
 $version
 ```
 
@@ -50,7 +50,7 @@ foreach ($test in 'self-test','delivery-test','parallel-test') {
 
 | Проверка | Условие успеха |
 |---|---|
-| `self-test` | `Stolz AI 2.7.0 OK` |
+| `self-test` | `Stolz AI 2.8.0 OK` |
 | `delivery-test` | T13–T15 прошли, `service=simulated`. Git локальный, внешняя поставка имитируется. |
 | `parallel-test` | `live=false`, `workers=2`, `aw/alpha` и `aw/beta`, `separateSessions=true`, `originalIntact=true`, `checkedFiles=2`, оба состояния `review`. Каждый тестовый процесс меняет один и тот же путь в своём дереве. Оба ждут друг друга перед завершением. |
 

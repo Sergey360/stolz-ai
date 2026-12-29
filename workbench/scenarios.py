@@ -1,0 +1,314 @@
+"""Owner-facing pipeline service. Only the dispatcher schedules automatic transitions."""
+
+import json
+import re
+import threading
+import time
+
+from . import api_steps, blueprints as bp, profile, scenario_calls as calls, scenario_store as repo, teams
+from .paths import Block, clean, digest
+
+BUSY = "В задаче уже есть незавершённый сценарий."
+CONFIRM = "Проверьте входы, назначения и лимит перед запуском."
+
+
+def seal(value):
+    return digest(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+
+
+def request_id(data):
+    value = data.get("request")
+    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{32}", value):
+        raise Block(CONFIRM)
+    return value
+
+
+def preview(app, data):
+    plan = bp.blueprint(data["plan"])
+    bindings = bp.bindings(data["bindings"])
+    repo.safe(app, [plan, bindings])
+    rows = {r["id"]: r for r in plan["steps"] if r["enabled"]}
+    if set(bindings["members"]) - {r["id"] for r in plan["steps"]}:
+        raise Block("В профиле остались назначения удалённых шагов.")
+    target = bp.target(app, data.get("target"))
+    limits, stamp = bp.authority(app, target)
+    limit = teams.limit(data.get("limit", limits["maxSteps"]), limits["maxSteps"])
+    errors = bp.issues(plan)
+    assignments = {}
+    total = 0
+    for ident, row in rows.items():
+        total += row["mode"] in ("api", "agent", "author")
+        try:
+            a = bp.resolve(app, target, row, bindings["members"].get(ident), limits)
+            assignments[ident] = a
+        except Block as exc:
+            errors.append(dict(step=ident, code="assignment", reason=str(exc)))
+    if total > limit:
+        errors.append(dict(step="", code="budget"))
+    inputs = data["values"]
+    keys = {r["id"] for r in plan["inputs"]}
+    if not isinstance(inputs, dict) or set(inputs) - keys:
+        raise Block("Проверьте параметры запуска.")
+    repo.safe(app, inputs)
+    for row in plan["inputs"]:
+        try:
+            clean(inputs.get(row["id"]), bp.MAX_TEXT)
+        except Block as exc:
+            errors.append(dict(step=row["id"], code="value", reason=str(exc)))
+    if errors:
+        return None, dict(issues=errors)
+    db = app.store.db
+    config = dict(plan=plan, bindings=bindings, planRef=repo.reference(db, data, "plan", plan),
+                  bindingsRef=repo.reference(db, data, "bindings", bindings), assignments=assignments,
+                  policy=stamp, limit=limit, owner=bp.owner(target), task=target["id"] if target else None)
+    proof = seal([config, inputs, app.store.epoch])
+    recipients = {k: teams.presentation(v) for k, v in assignments.items()}
+    return config, dict(issues=[], recipients=recipients, seal=proof, calls=total, limit=limit)
+
+
+def start(app, data):
+    db = app.store.db
+    request = request_id(data)
+    if data.get("confirmed") is not True:
+        raise Block(CONFIRM)
+    if db.execute("SELECT 1 FROM scenario_runs WHERE id=?", (request,)).fetchone():
+        prior = repo.read(db, request)
+        if prior["seal"] != data.get("seal") or prior["requestBody"] != seal(data):
+            raise Block(repo.CHANGED)
+        return repo.describe(prior)
+    config, proof = preview(app, data)
+    if not config or proof["seal"] != data.get("seal"):
+        raise Block(CONFIRM)
+    if config["task"] and db.execute(
+            "SELECT 1 FROM scenario_runs WHERE task=? AND state NOT IN ('done','stopped') LIMIT 1",
+            (config["task"],)).fetchone():
+        raise Block(BUSY)
+    run = dict(**config, id=request, rev=0, seal=proof["seal"], requestBody=seal(data),
+               recipients=proof["recipients"], attempts=[], materials={}, selected={}, feedback={}, pendingApproval={},
+               pause=False, calls=0)
+    inputs = [repo.text_material(run, k, v, {}, "owner") for k, v in data["values"].items()]
+    repo.advance(run)
+    repo.save(app, run, inputs)
+    return repo.describe(run)
+
+
+def fail(app, run, exc):
+    from .engine import safe_error
+
+    item = run["attempts"][-1] if run["attempts"] else None
+    unclear = run["state"] in ("sending", "author")
+    state = "unknown" if unclear else "blocked"
+    if item and item["state"] in ("intent", "sending", "queued"):
+        item.update(state=state, finished=time.time())
+    if run["state"] == "intent" and run["pause"]:
+        run.update(state="paused", reason="", pause=False)
+    else:
+        run.update(state=state, reason=repo.UNCLEAR if unclear else safe_error(exc), pause=False)
+    repo.save(app, run)
+
+
+def recover(app):
+    db = app.store.db
+    repo.initialize(db)
+    rows = db.execute("SELECT id FROM scenario_runs WHERE state IN ('intent','sending')").fetchall()
+    for (rid,) in rows:
+        run = repo.read(db, rid)
+        if run["state"] == "sending":
+            fail(app, run, Block(repo.UNCLEAR))
+        else:
+            run["attempts"][-1].update(state="unsent", finished=time.time())
+            repo.advance(run, hold=run["pause"])
+            repo.save(app, run)
+
+
+def execute(app, run, row, item, limits, slot):
+    try:
+        calls.invoke(app, run, row, item, limits)
+    except Exception as exc:
+        with app.store.mutex:
+            fresh = repo.read(app.store.db, run["id"])
+            if (fresh["state"] in ("intent", "sending")
+                    and fresh["attempts"][-1]["id"] == item["id"]):
+                fail(app, fresh, exc)
+    finally:
+        with app.store.mutex:
+            app.active.pop(slot, None)
+            app.wake.set()
+
+
+def dispatch(app, threads):
+    """Called under the same mutex as Engine._reserve. At most one step per run per pass."""
+    db = app.store.db
+    pending = db.execute(
+        "SELECT id,task,state FROM scenario_runs WHERE state IN ('ready','author') ORDER BY changed"
+    ).fetchall()
+    for rid, task_id, state in pending:
+        slot = task_id or "studio:" + rid
+        if slot in app.active or app.diagnostic or app.closing or app.shutdown.is_set():
+            continue
+        if task_id and app.api_steps.activity(task_id)["active"]:
+            continue
+        run = repo.read(db, rid)
+        try:
+            if state == "author":
+                calls.collect(app, run)
+                continue
+            if len(app.active) >= app.limits()[0]:
+                continue
+            task, limits, row, a, uses = calls.ready(app, run)
+            if row["mode"] == "api" and len(app.api_steps.calls) >= api_steps.MAX_CALLS:
+                continue
+            item = calls.attempt(run, row, a, uses)
+            if row["mode"] == "author":
+                calls.enqueue(app, run, task, row, item)
+            elif row["mode"] == "tool":
+                value = calls.tool(app, run, row, item)
+                result = repo.accept(run, row, item, value)
+                repo.save(app, run, [result])
+            else:
+                run["state"] = "intent"
+                repo.save(app, run)
+                thread = threading.Thread(target=execute, daemon=True, name="studio-" + rid[:8],
+                                          args=(app, run, row, item, limits, slot))
+                app.active[slot] = next(i for i in range(1, 6) if i not in app.active.values())
+                try:
+                    thread.start()
+                except Exception:
+                    app.active.pop(slot, None)
+                    raise
+                threads.append(thread)
+        except Exception as exc:
+            # Failed enqueue/commit can mutate the local draft. Reload only the last committed checkpoint.
+            fail(app, repo.read(db, rid), exc)
+
+
+def reassign(app, run, data):
+    row = repo.current(run)
+    if row["mode"] not in ("api", "agent"):
+        raise Block("Для этого шага нельзя сменить подключение.")
+    task, limits = calls.live(app, run)
+    ident = row["id"]
+    binding = bp.bindings(dict(name="run", members={ident: data["member"]}))["members"][ident]
+    repo.safe(app, binding)
+    a = bp.resolve(app, task, row, binding, limits)
+    proof = seal([run["id"], run["rev"], a])
+    if data.get("action") == "choice":
+        return dict(recipient=teams.presentation(a), seal=proof)
+    if data.get("confirmed") is not True or proof != data.get("seal"):
+        raise Block(CONFIRM)
+    run["bindings"]["members"][ident] = binding
+    run["bindingsRef"] = None
+    run["recipients"][ident] = teams.presentation(a)
+    run["assignments"][ident] = a
+    run.update(state="paused", reason="")
+
+
+def control(app, data):
+    run = repo.read(app.store.db, data["id"])
+    if run["rev"] != data.get("rev"):
+        raise Block(repo.CHANGED)
+    action, state = data["action"], run["state"]
+    additions = []
+    if action == "pause" and state in ("ready", "author", "sending", "intent"):
+        if state == "ready":
+            run["state"] = "paused"
+        else:
+            run["pause"] = True
+    elif action == "stop" and state in ("ready", "paused", "blocked", "waiting", "approval"):
+        if data.get("confirmed") is not True:
+            raise Block("Подтвердите остановку сценария.")
+        run.update(state="stopped", reason="")
+    elif action == "resume" and state in ("paused", "blocked"):
+        calls.ready(app, run)
+        repo.advance(run)
+    elif action == "approve" and state == "approval":
+        task, limits = calls.live(app, run)
+        calls.sources(app, run, {run["step"]: run["selected"][run["step"]]}, task, limits)
+        if run["pendingApproval"].pop(run["step"], None) != run["selected"][run["step"]]:
+            raise Block(repo.CHANGED)
+        repo.advance(run, hold=run["pause"])
+    elif action == "provide" and state == "waiting":
+        _, _, row, a, uses = calls.ready(app, run)
+        if row["mode"] != "manual":
+            raise Block(repo.CHANGED)
+        repo.safe(app, data["value"])
+        item = calls.attempt(run, row, a, uses)
+        additions.append(repo.accept(run, row, item, data["value"]))
+    elif action == "return" and state in ("approval", "paused", "done", "blocked", "waiting"):
+        if state == "done" and run["task"] and app.store.db.execute(
+                "SELECT 1 FROM scenario_runs WHERE task=? AND state NOT IN ('done','stopped') LIMIT 1",
+                (run["task"],)).fetchone():
+            raise Block(BUSY)
+        row = repo.current(run, data["step"])
+        ident = row["id"]
+        ref = run["selected"].get(ident)
+        note = clean(data["note"], 2000).strip()
+        repo.safe(app, note)
+        task, limits = calls.live(app, run)
+        uses = repo.selected(run, row)
+        calls.sources(app, run, uses, task, limits)
+        if not ref or any(r["step"] == ident and r["uses"] == uses and r.get("note") == note
+                          and r.get("result") for r in run["attempts"]):
+            raise Block("Уточните причину возврата или измените входные данные.")
+        del run["selected"][ident]
+        run["feedback"][ident] = note
+        repo.invalidate(run)
+        repo.advance(run, hold=True)
+    elif action in ("choice", "reassign") and state in ("paused", "blocked"):
+        choice = reassign(app, run, data)
+        if choice:
+            return choice
+    elif action == "resolve" and state == "unknown":
+        if data.get("confirmed") is not True:
+            raise Block(repo.UNCLEAR)
+        item = run["attempts"][-1]
+        item["resolution"] = clean(data.get("note"), 1000)
+        repo.safe(app, item["resolution"])
+        if item["mode"] == "author":
+            run.update(state="stopped", reason="")
+        elif data.get("value"):
+            task, limits = calls.live(app, run)
+            calls.sources(app, run, item["uses"], task, limits)
+            repo.safe(app, data["value"])
+            additions.append(repo.accept(run, repo.current(run), item, data["value"]))
+            run["pendingApproval"][item["step"]] = item["result"]
+            run.update(state="approval", step=item["step"], reason="")
+        else:
+            item["state"] = "reconciled"
+            run.update(state="paused", reason="")
+    else:
+        raise Block(repo.CHANGED)
+    repo.save(app, run, additions)
+    return repo.describe(run)
+
+
+def handle(app, method, data):
+    with app.store.mutex:
+        app.authorize()
+        db = app.store.db
+        if method == "studio-list":
+            return dict(library=repo.library(db), runs=repo.recent(db, data.get("task"), offset=data.get("offset", 0)),
+                        limit=profile.policy(app.home)[0]["maxSteps"])
+        if method == "studio-save":
+            return repo.save_library(app, data)
+        if method == "studio-open":
+            return repo.record(db, data)
+        if method == "studio-drop":
+            return repo.drop(app, data)
+        if method == "studio-history":
+            return bp.history(app, bp.target(app, data))
+        if method == "studio-preview":
+            return preview(app, data)[1]
+        if method == "studio-start":
+            return start(app, data)
+        if method == "studio-run":
+            run = repo.read(db, data["id"])
+            if run["rev"] == data.get("rev"):
+                return dict(unchanged=True)
+            return repo.describe(run)
+        if method == "studio-value":
+            run = repo.read(db, data["id"])
+            return dict(text=repo.load_material(db, run, data["ref"]).decode())
+        if method == "studio-control":
+            return control(app, data)
+        raise Block("Неизвестное действие сценария.")

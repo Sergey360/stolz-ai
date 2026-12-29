@@ -29,6 +29,7 @@ import {
   warn,
 } from "./widgets.js";
 import { apiBar } from "./api-models.js";
+import { studioBar, studioTools } from "./studio.js";
 import { teamActivity, roleSummary } from "./teams.js";
 import { markdown } from "./markdown.js";
 import { agentLabel, modeLabel, modelText, routeText, capabilities, reading } from "./settings.js";
@@ -537,6 +538,7 @@ function resultTools(t) {
     '<div class="md" id="report"></div><pre class="raw" id="raw" hidden></pre><div class="reportTools">' +
     button("copyResult", l("copy"), "copy") +
     button("source", l("source"), "code", "", "id=srcToggle") +
+    studioTools(t) +
     '<span class="sp"></span>' +
     (n ? button("diff", count(n, "files"), "file") : "") +
     (c ? button("proofs", count(c, "checks"), "done") : "") +
@@ -598,6 +600,7 @@ export async function renderTask({ switching = false, pin = false } = {}) {
     (t.result && ["ready", "sending", "held", "returned"].includes(t.reviewStep?.state)
       ? hint(l("reviewDraft")) : "") +
     (t.result ? resultTools(t) : "") +
+    studioBar(t) +
     apiBar(t) +
     teamActivity(t) +
     reviewCard(t) +
@@ -669,7 +672,7 @@ document.addEventListener("selectionchange", () => {
     !s.toString().trim();
 });
 document.addEventListener("mousedown", (e) => {
-  if (e.target.closest("#extract, [data-act=apiCompose], [data-act=teamDocument]")) e.preventDefault();
+  if (e.target.closest("#extract, [data-act=studioUse], [data-act=apiCompose], [data-act=teamDocument]")) e.preventDefault();
 });
 
 function memory(p) {

@@ -79,7 +79,8 @@ function rootChoices(row) {
     box("apiProject" + n, root, Object.values(row.projects || {}).includes(root),
       'data-root="' + esc(root) + '"'));
   return title("apiPermitted") + (items.length
-    ? '<div class="apiRoots">' + items.join("") + "</div>" : hint(l("apiNoProject")));
+    ? '<div class="apiRoots">' + items.join("") + "</div>" : hint(l("apiNoProject"))) +
+    box("apiDetached", l("stNoScope"), !!row.standalone);
 }
 
 function levelSelect(id, levels, value) {
@@ -163,6 +164,7 @@ function editor(row, back, catalog = null) {
       auth: text("apiAuth"), credential: $("#apiKey")?.value || "", forget: !!$("#apiForget")?.checked,
       variable: $("#apiVariable")?.value.trim() || "", model: text("apiModel"),
       effort: text("apiEffort"), efforts: levels(),
+      standalone: $("#apiDetached").checked,
       roots: $$(".apiRoots input:checked").map((input) => input.dataset.root),
     };
     clearKey();

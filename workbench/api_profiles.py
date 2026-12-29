@@ -152,7 +152,7 @@ class Profiles:
             supplied = self.keys.get(key)
         row = dict(id=key, revision=old["revision"] + 1 if old else 1, name=name, base=base,
                    auth=auth, variable=variable, protocol=protocol, model=model, efforts=efforts,
-                   effort=effort, projects=roots)
+                   effort=effort, projects=roots, standalone=data.get("standalone") is True)
         value = supplied if auth == "memory" else self.variables.get(variable) if auth == "env" else None
         if self.contains_key(row, value):
             raise Block("Уберите ключ из полей подключения.")

@@ -220,6 +220,11 @@ class Qwen(Client):
 
     def notification(self, method, params):
         super().notification(method, params)
+        if method == "qwen/notify/session/title-update":
+            if (not self.sid or params.get("sessionId") != self.sid
+                    or params.get("v") != 1 or not isinstance(params.get("title"), str)):
+                raise Block(PROTOCOL)
+            return
         if method == "qwen/notify/session/model-update" and self.sid and not self.loading:
             if (params.get("sessionId") != self.sid
                     or params.get("currentModelId") != (self.selecting or self.current)):
@@ -235,6 +240,9 @@ class Qwen(Client):
             return
         if params["sessionId"] != self.sid:
             raise Block(PROTOCOL)
+        if kind == "session_info_update" and self.sid:
+            # Title/time notifications carry no answer, authority or routing change.
+            return
         if self.loading and kind in (
             "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "usage_update"
         ):

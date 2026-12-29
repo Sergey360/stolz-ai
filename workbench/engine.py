@@ -20,6 +20,7 @@ from . import (
     resources,
     review,
     role_calls,
+    scenarios,
     scope,
     stages,
     teams,
@@ -157,6 +158,7 @@ class Engine:
                 )
 
         resources.recover(self.store)
+        scenarios.recover(self)
 
     @property
     def busy(self):
@@ -835,16 +837,18 @@ class Engine:
             response = verify(self.home, t, check, before_external=lambda: turns.external(self, t))
             turns.finish_check(t, response)
             memo.verification(t, response)
+            if response.get("ok") and op == "finish" and t["mode"] == "analysis":
+                failure = ""
+                if not t["reads"] and not t.get("withoutSpec"):
+                    failure = "Сначала изучите файлы проекта"
+                elif any(item not in a["text"] for item in t["required"]):
+                    failure = "Не все обязательные фрагменты есть в отчёте"
+                if failure:
+                    t["result"] = ""
+                    response = dict(failed=failure, missingEvidence=True)
             if response.get("ok"):
                 t["proofs"] = [response]
                 if op == "finish":
-                    if t["mode"] == "analysis":
-                        if not t["reads"] and not t.get("withoutSpec"):
-                            return {"failed": "Сначала изучите файлы проекта"}
-                        if any(item not in a["text"] for item in t["required"]):
-                            return {
-                                "failed": "Не все обязательные фрагменты есть в отчёте"
-                            }
                     with self.store.mutex:
                         check()
                         conversation.yield_to_queue(self, t)
@@ -861,7 +865,8 @@ class Engine:
         memo.controlled(t, op, name, response)
         # A rephrased report cannot change the absence of an edit.
         empty_finish = op == "finish" and response.get("missingChange") is True
-        signature = digest(wire([op if empty_finish else a, response]))
+        missing_evidence = op == "finish" and response.get("missingEvidence") is True
+        signature = digest(wire([op if empty_finish or missing_evidence else a, response]))
         t["repeat"] = t["repeat"] + 1 if t["prior"] == signature else 1
         t["prior"] = signature
         t["memory"].append(
@@ -884,6 +889,8 @@ class Engine:
             )
         ):
             t["usefulSteps"] = t.get("usefulSteps", 0) + 1
+        if missing_evidence and t["repeat"] >= 3:
+            raise Block(response["failed"] + ". Три попытки без прогресса. Уточните задачу в чате.")
         if empty_finish and t["repeat"] >= 3:
             raise Block(
                 "Три отчёта подряд без правки исходников. "
@@ -1431,6 +1438,7 @@ class Engine:
                                 self.store.save(t, "blocked", t["reason"])
                                 raise
                             threads.append(thread)
+                        scenarios.dispatch(self, threads)
                 except Exception as e:
                     self.fault = safe_error(e)
                     break

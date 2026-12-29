@@ -112,6 +112,7 @@ function staticLabels() {
   entry.setAttribute("aria-label", l("newMessage"));
   fixed("#fresh", "compose", "new", gap + shortcut("Alt N"));
   fixed("#filter", "question", "attention", gap + '<span class="num" id="num"></span>');
+  fixed("#studio", "branch", "stStudio");
   fixed("#prefs", "settings", "settings");
   fixed("#demo", "info", "example", gap + icon("go"));
   $("#inspect span").textContent = l("details");

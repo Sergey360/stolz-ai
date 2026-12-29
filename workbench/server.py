@@ -40,6 +40,8 @@ PUBLIC = {
             "settings",
             "api-models",
             "teams",
+            "studio",
+            "studio-run",
             "views",
             "open-view",
             "widgets",
@@ -155,6 +157,10 @@ def details(app, key, *, paged=False):
 
     data["turn"] = turns.public(t, policy(app.home)[0])
     data["apiSteps"] = app.api_steps.activity(key)
+    from .scenario_store import receipts
+
+    with app.store.mutex:
+        data["scenarios"] = receipts(app.store.db, t)
     if t.get("team"):
         data["team"] = teams.task_view(t)
 
@@ -298,6 +304,10 @@ def api(server, method, data):
 
 def dispatch(server, method, data):
     app = server.app
+    if method.startswith("studio-"):
+        from . import scenarios
+
+        return scenarios.handle(app, method, data)
     if method == "teams" or method.startswith("team-"):
         return teams.handle(app, method, data)
     if method.startswith("api-"):

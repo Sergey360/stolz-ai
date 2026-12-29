@@ -22,7 +22,7 @@ SESSION_INDEX = """CREATE TABLE IF NOT EXISTS session_owners(
 
 def schema_level(db):
     level = db.execute("PRAGMA user_version").fetchone()[0]
-    if level not in (0, 2, 3, 4, 5, 6, 7, 8):
+    if level not in (0, 2, 3, 4, 5, 6, 7, 8, 9):
         raise Block("Нужна служба, совместимая с версией профиля")
     return level
 

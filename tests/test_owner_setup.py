@@ -92,7 +92,7 @@ class OwnerSetup(unittest.TestCase):
             db.execute("PRAGMA user_version=999")
             with self.assertRaises(Block):
                 install(self.root, self.home)
-            db.execute("PRAGMA user_version=8")
+            db.execute("PRAGMA user_version=9")
             db.execute("INSERT INTO tasks_v2 VALUES ('review')")
             db.commit()
             self.assertEqual(install(self.root, self.home), "deferred")

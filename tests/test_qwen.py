@@ -143,6 +143,14 @@ class QwenPeer(Peer):
                 update("tool_call", status="pending", title="write_file")
             if mode == "wrongThread":
                 pipe.sid = str(uuid.uuid4())
+            if mode == "otherTitle":
+                pipe.event("session/update", sessionId=str(uuid.uuid4()),
+                           update=dict(sessionUpdate="session_info_update", title="other"))
+            if mode == "title":
+                update("session_info_update", title="private title")
+                pipe.event("qwen/notify/session/title-update", sessionId=pipe.sid, v=1, title="private title")
+            if mode == "otherTitleExtension":
+                pipe.event("qwen/notify/session/title-update", sessionId=str(uuid.uuid4()), v=1, title="other")
             if mode == "wrongTurn":
                 update("agent_message_chunk", content={"type": "text", "text": "old"},
                        _meta={"qwenTranscript": True})
@@ -258,6 +266,26 @@ class QwenTask(AgentContract, unittest.TestCase):
         self.assertEqual(again["result"], "Second answer")
         self.assertFalse(again["capabilities"]["primary"]["compress"])
         self.assertTrue(any(x["method"] == "session/load" for x in self.peer.calls))
+
+    def test_title_is_only_metadata_for_this_session(self):
+        self.setup_profile()
+        self.peer.mode = "title"
+        self.submit()
+        t = self.drive()
+        self.assertEqual(t["state"], "review", t["reason"])
+        self.assertNotIn("private title", json.dumps(t))
+
+    def test_title_of_a_different_session_aborts(self):
+        self.setup_profile()
+        self.peer.mode = "otherTitle"
+        self.submit()
+        self.assertEqual(self.drive()["state"], "blocked")
+
+    def test_title_extension_of_a_different_session_aborts(self):
+        self.setup_profile()
+        self.peer.mode = "otherTitleExtension"
+        self.submit()
+        self.assertEqual(self.drive()["state"], "blocked")
 
     def test_optional_usage_not_required(self):
         self.setup_profile()
