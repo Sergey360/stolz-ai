@@ -46,6 +46,16 @@ class Portable(unittest.TestCase):
         self.assertIn(f"--remap-path-prefix={vendor}=crates", flags)
         self.assertIn(f"--remap-path-prefix={self.root}=stolz", flags)
 
+    def test_apple_shader_source_uses_the_application_lock(self):
+        vendor = self.root / "vendor"
+        vendor.mkdir()
+        (vendor / "gpui-0.3.0").mkdir()
+        with patch("desktop.build.subprocess.run") as run:
+            with self.assertRaisesRegex(build.NotReady, "cargo vendor --locked"):
+                build.dependencies("cargo", {}, "aarch64-apple-darwin", self.root,
+                                   vendor, self.root / "Cargo.toml")
+            run.assert_not_called()
+
     def test_interpreter_has_no_ambient_modules_or_unsafe_paths(self):
         for name in ("bin/python3.13", "lib/libpython3.13.dylib", "lib/python3.13/os.py"):
             self.assertEqual(str(portable.runtime_path("python/" + name).as_posix()), name)
@@ -154,6 +164,11 @@ class Portable(unittest.TestCase):
         self.assertNotRegex(workflow, r"pull_request|secrets\.|: write|gh release|git push|self-hosted")
         self.assertIn("github.sha", workflow)
         self.assertIn("needs: desktop", workflow)
+        self.assertIn("name: staged-${{ matrix.target }}-${{ github.sha }}-${{ github.run_attempt }}", workflow)
+        self.assertIn("artifact-ids: ${{ needs.desktop.outputs[matrix.target] }}", workflow)
+        for target in portable.PLATFORMS.values():
+            self.assertIn(target + ": ${{ steps.binding.outputs." + target + " }}", workflow)
+        self.assertNotIn("--versioned-dirs", workflow)
         self.assertIn("python -u -m desktop.accept", workflow)
         self.assertIn("path: accepted/Stolz-AI-", workflow)
         self.assertIn("github.run_attempt", workflow)

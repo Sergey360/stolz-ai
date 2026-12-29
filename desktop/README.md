@@ -22,9 +22,11 @@
 
 ```sh
 cd desktop
-cargo vendor --locked --versioned-dirs vendor
+cargo vendor --locked vendor
 cd ..
 ```
+
+На Mac сборщик GPUI ищет файлы библиотеки в `vendor/gpui`. Стандартная команда выше создаёт такой каталог. Если у вас только `gpui-0.3.0`, укажите новую папку для зависимостей и выполните команду без `--versioned-dirs`.
 
 ### Проверка и запуск
 

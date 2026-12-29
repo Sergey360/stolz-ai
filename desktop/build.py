@@ -252,6 +252,10 @@ def dependencies(cargo, env, target_id, home, vendor, manifest):
         raise NotReady(
             "Local dependencies are missing. Specify --vendor or STOLZ_VENDOR."
         )
+    # The Apple shader generator locates ../gpui/src/gpui.rs. With a versioned
+    # directory it runs another cargo metadata against its own, different lock.
+    if target_id.endswith("-darwin") and not (vendor / "gpui/src/gpui.rs").is_file():
+        raise NotReady("On macOS prepare a fresh directory with cargo vendor --locked (without --versioned-dirs).")
     # Cargo has its own manifest and checksum validation for directory sources.
     directory = json.dumps(vendor.resolve(strict=True).as_posix(), ensure_ascii=False)
     (home / "config.toml").write_text(
