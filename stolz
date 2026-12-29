@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+if [ -n "$GIGA_PYTHON" ]; then
+    exec "$GIGA_PYTHON" -I -B -X utf8 "$root/run.py" "$@"
+fi
+for bin in python3.13 python3.12 python3 python; do
+    if command -v "$bin" >/dev/null 2>&1 &&
+        "$bin" -I -B -c 'import sys; sys.exit(sys.version_info[:2] not in {(3,12), (3,13)})' 2>/dev/null; then
+        exec "$bin" -I -B -X utf8 "$root/run.py" "$@"
+    fi
+done
+printf '%s\n' 'Python 3.12 or 3.13 required. Set GIGA_PYTHON to its absolute path.' >&2
+exit 1

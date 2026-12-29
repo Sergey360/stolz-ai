@@ -1,0 +1,13 @@
+{
+  "strict": false,
+  "maxWorkers": 2,
+  "projects": {},
+  "disabled": [],
+  "requiredSkills": [],
+  "requireSpec": false,
+  "progressRoots": [],
+  "checks": {},
+  "turnSeconds": 180,
+  "maxSteps": 80,
+  "maxRestarts": 2
+}

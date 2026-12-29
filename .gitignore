@@ -1,0 +1,35 @@
+# Локальные данные и результаты проверок
+.workbench/
+# Профили, локальные правила и реквизиты подключения
+/api.json
+/service.json
+/policy.json
+/DECISION_POLICY.md
+DECISION_POLICY.personal*
+/.stolz/
+/private/
+.local/
+.env
+.env.*
+!.env.example
+*.log
+*.db
+*.db-*
+*.sqlite*
+__pycache__/
+.venv/
+.DS_Store
+Thumbs.db
+.gigacode/settings.local.json
+.gigacode/GIGACODE.local.md
+.qwen/settings.local.json
+dist/
+build/
+.pytest_cache/
+*.pyc
+.coverage
+*.egg-info/
+.ruff_cache/
+/desktop/target/
+/desktop/vendor/
+/desktop/.cargo/

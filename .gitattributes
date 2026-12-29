@@ -1,0 +1,21 @@
+* text=auto
+*.md text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+*.py text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+Cargo.lock text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+*.svg text eol=lf
+*.html text eol=lf
+.openspec-target text eol=lf
+
+*.cmd text eol=crlf
+*.command text eol=lf
+*.sh text eol=lf
+stolz text eol=lf
+gigasdlc text eol=lf
+DECISION_POLICY.personal* export-ignore

@@ -1,0 +1,970 @@
+//! Profile-scoped system menu. The local service owns all task data.
+//! The menu only receives counts, neutral labels and opaque event addresses.
+use crate::{
+    ipc::{Hub, Options, Worker},
+    workspace::Desktop,
+};
+use async_channel::Sender;
+use gpui::{prelude::*, *};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+#[cfg(windows)]
+#[path = "tray_windows.rs"]
+mod platform;
+
+#[cfg(target_os = "macos")]
+#[path = "tray_macos.rs"]
+mod platform;
+
+pub use platform::COMBO;
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    Open,
+    New(Option<Value>),
+    Activated(WindowId),
+    WindowsReady,
+    Refresh,
+    Inbox,
+    Exit,
+    Toggle(&'static str),
+    Notice(u32),
+    Menu,
+    Suspend,
+    Resume,
+    #[cfg(windows)]
+    DisplayChanged,
+    ShellReset,
+    PermissionDenied,
+    #[cfg(windows)]
+    Park(WindowId),
+    Closed(WindowId),
+    Tick,
+    Reply(Option<Value>),
+    Reconnect,
+    #[cfg(feature = "lab")]
+    Test(String),
+}
+
+#[derive(Clone, PartialEq, Default)]
+pub struct Status {
+    pub windows: bool,
+    pub tray: bool,
+    pub keys: bool,
+    pub notify: bool,
+    pub tooltip: String,
+    pub alert: bool,
+    pub words: Value,
+    pub counts: Value,
+    pub version: u64,
+}
+
+impl Status {
+    pub fn label(&self, key: &str) -> String {
+        self.words[key].as_str().unwrap_or("Stolz AI").to_owned()
+    }
+    pub fn menu(&self, hotkey: bool) -> Vec<(String, Action, bool)> {
+        let shortcut = if self.keys && !hotkey {
+            "trayConflict"
+        } else {
+            "trayShortcut"
+        };
+        let separator = (String::new(), Action::Open, false);
+        let mut items = vec![
+            (self.label("trayOpen"), Action::Open, false),
+            (
+                format!(
+                    "{} · {}",
+                    self.label("trayInbox"),
+                    self.counts["pending"].as_u64().unwrap_or(0)
+                ),
+                Action::Inbox,
+                false,
+            ),
+            separator.clone(),
+            (
+                self.label("trayNotify"),
+                Action::Toggle("notifications"),
+                self.notify,
+            ),
+            (
+                format!("{} · {COMBO}", self.label(shortcut)),
+                Action::Toggle("shortcut"),
+                self.keys,
+            ),
+            separator,
+            (self.label("trayQuit"), Action::Exit, false),
+        ];
+        if self.windows {
+            items.insert(1, (self.label("trayNewWindow"), Action::New(None), false));
+        }
+        items
+    }
+    fn update(&mut self, data: &mut Value) {
+        if let Some(words) = data.get_mut("words") {
+            self.words = words.take()
+        }
+        self.counts = data["counts"].take();
+        self.tray = data["options"]["tray"] == true;
+        self.keys = data["options"]["shortcut"] == true;
+        self.notify = data["options"]["notifications"] == true;
+        self.version = data["options"]["revision"].as_u64().unwrap_or(0);
+        let waiting = self.counts["questions"].as_u64().unwrap_or(0);
+        self.alert = self.counts["pending"].as_u64().unwrap_or(0) > 0;
+        self.tooltip = format!("Stolz AI · {}: {waiting}", self.label("trayQuestions"));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub struct Capability {
+    pub tray: bool,
+    pub shortcut: bool,
+}
+
+#[derive(Clone)]
+pub struct Panel {
+    pub tx: Sender<Action>,
+    pub status: Status,
+    pub supported: Capability,
+    pub intro: bool,
+    pub denied: bool,
+    pub gap: bool,
+    pub suspended: bool,
+    pub multiple: bool,
+}
+
+impl Panel {
+    pub fn emit(&self, action: Action) {
+        let _ = self.tx.try_send(action);
+    }
+}
+
+#[cfg(windows)]
+struct EmptySurface;
+
+#[cfg(windows)]
+impl Render for EmptySurface {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().bg(rgb(0x15181c))
+    }
+}
+
+struct Shell {
+    #[cfg(windows)]
+    empty: Option<WindowHandle<Desktop>>,
+    native: platform::Native,
+    source: Worker,
+    opts: Options,
+    panel: Panel,
+    profile: String,
+    notice: Option<(u32, Value)>,
+    sequence: u32,
+    view: Option<WindowHandle<Desktop>>,
+    windows: Vec<WindowHandle<Desktop>>,
+    hub: Hub,
+    instance: u64,
+    cycle: u64,
+    busy: bool,
+    online: bool,
+    request: Option<&'static str>,
+    pending: Option<&'static str>,
+    #[cfg(feature = "lab")]
+    runs: u32,
+}
+
+impl Shell {
+    fn transmit(&mut self, request: Value, cx: &mut AsyncApp) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let tx = self.panel.tx.clone();
+        let reply = self.source.replies.clone();
+        if !self.source.request(request) {
+            self.panel.emit(Action::Reply(None));
+            return;
+        }
+        cx.spawn(async move |_| {
+            let _ = tx.send(Action::Reply(reply.recv().await.ok())).await;
+        })
+        .detach();
+    }
+
+    fn poll(&mut self, cx: &mut AsyncApp) {
+        let enabled = self.panel.supported.tray && !self.panel.suspended && !self.panel.denied;
+        self.transmit(
+            json!({"op":"pulse","allow":enabled,"expectedProfile":self.profile}),
+            cx,
+        )
+    }
+
+    fn inform(&self, cx: &mut AsyncApp) {
+        for view in &self.windows {
+            let _ = view.update(cx, |state, _, cx| {
+                state.panel_update(self.panel.clone(), cx);
+            });
+        }
+    }
+
+    fn toggle(&mut self, k: &'static str, cx: &mut AsyncApp) {
+        if self.busy {
+            self.pending = Some(k);
+            return;
+        }
+        let s = &self.panel.status;
+        let value = match k {
+            "shortcut" => !s.keys,
+            "tray" => !s.tray,
+            "notifications" => !s.notify,
+            _ => return,
+        };
+        if !self.online {
+            return;
+        }
+        self.request = Some(k);
+        self.transmit(
+            json!({"op":"set","key":k,"value":value,"revision":s.version}),
+            cx,
+        )
+    }
+
+    fn reply(&mut self, reply: Option<Value>, cx: &mut AsyncApp) {
+        self.busy = false;
+        let action = self.request.take();
+        if let Some(mut response) = reply.filter(|r| r["ok"] == true) {
+            let mut data = response["value"].take();
+            if data["idle"] != true {
+                let Some(profile) = data["profile"].as_str() else {
+                    return;
+                };
+                if !self.profile.is_empty() && self.profile != profile {
+                    self.disconnected(cx);
+                    return;
+                }
+                self.profile = profile.to_owned();
+                self.online = true;
+                self.panel.gap |= data["gap"] == true;
+                self.panel.status.update(&mut data);
+                if action == Some("notifications") {
+                    self.panel.denied = false;
+                    if self.panel.status.notify {
+                        self.native.ask_permission()
+                    }
+                }
+                let s = &self.panel.status;
+                self.panel.supported = self.native.apply(s);
+                if !s.notify || !self.panel.supported.tray {
+                    self.notice = None
+                }
+                if !self.panel.suspended
+                    && s.notify
+                    && self.panel.supported.tray
+                    && !self.panel.denied
+                    && let Some(kind) = data["notice"]["kind"].as_str()
+                {
+                    let word = match kind {
+                        "question" => "trayQuestion",
+                        "result" => "trayResult",
+                        "action" => "trayAction",
+                        _ => "trayBatch",
+                    };
+                    self.sequence = self.sequence.saturating_add(1);
+                    self.notice = None;
+                    if self.native.show(self.sequence, &s.label(word)) {
+                        let event = &data["notice"];
+                        self.notice = Some((
+                            self.sequence,
+                            json!({"op":"notification","profile":self.profile,
+                            "id":event["id"],"event":event["event"]}),
+                        ));
+                    } else {
+                        self.panel.emit(Action::PermissionDenied);
+                    }
+                }
+                self.inform(cx);
+            }
+            if let Some(key) = self.pending.take() {
+                self.toggle(key, cx)
+            }
+        } else {
+            self.disconnected(cx);
+        }
+    }
+
+    fn disconnected(&mut self, cx: &mut AsyncApp) {
+        self.online = false;
+        self.pending = None;
+        self.notice = None;
+        let s = &mut self.panel.status;
+        s.tooltip = format!("Stolz AI · {}", s.label("trayOffline"));
+        s.alert = true;
+        self.panel.supported = self.native.apply(s);
+        self.inform(cx);
+    }
+
+    fn reconnect(&mut self, cx: &mut AsyncApp) {
+        if self.busy {
+            return;
+        }
+        let mut options = self.opts.clone();
+        options.existing = true;
+        options.indicator = true;
+        self.source = Worker::new(options);
+        self.poll(cx);
+    }
+
+    fn remember(&mut self, view: WindowHandle<Desktop>) {
+        self.windows.retain(|v| v.window_id() != view.window_id());
+        self.windows.push(view);
+        self.view = Some(view);
+        self.panel.multiple = self.windows.len() > 1;
+    }
+
+    fn forget(&mut self, id: WindowId) {
+        self.windows.retain(|v| v.window_id() != id);
+        self.view = self.windows.last().copied();
+        self.panel.multiple = self.windows.len() > 1;
+    }
+
+    #[cfg(windows)]
+    fn recover_positions(&self, cx: &mut AsyncApp) {
+        for handle in &self.windows {
+            let _ = handle.update(cx, |_, w, _| platform::recover_position(w));
+        }
+    }
+
+    fn refresh_windows(&mut self, cx: &mut AsyncApp) {
+        if self.panel.suspended || self.windows.is_empty() {
+            return;
+        }
+        self.cycle += 1;
+        for handle in &self.windows {
+            let _ = handle.update(cx, |state, w, cx| {
+                state.poll_window(self.cycle, w, cx);
+            });
+        }
+    }
+
+    async fn reveal(&mut self, cx: &mut AsyncApp, mut action: Option<Value>) -> bool {
+        let testing = self.opts.smoke;
+        let wanted = action.as_ref().and_then(|a| a["id"].as_str());
+        let matched = wanted.and_then(|id| {
+            self.windows.iter().rev().copied().find(|h| {
+                h.update(cx, |d, _, _| {
+                    d.task["id"] == id && d.task["preview"] != true && d.task["coordinator"] != true
+                })
+                .unwrap_or(false)
+            })
+        });
+        if let Some(handle) = matched.or(self.view) {
+            let existing = handle.update(cx, |state, w, cx| {
+                if !testing {
+                    #[cfg(windows)]
+                    platform::visible(w, true);
+                    w.activate_window();
+                }
+                state.show_event(action.take(), w, cx);
+            });
+            if existing.is_ok() {
+                self.remember(handle);
+                if !testing {
+                    cx.update(|a| a.activate(true))
+                }
+                return true;
+            }
+            self.forget(handle.window_id());
+        }
+        self.open_window(cx, action).await
+    }
+
+    async fn open_window(&mut self, cx: &mut AsyncApp, action: Option<Value>) -> bool {
+        let testing = self.opts.smoke;
+        let mut options = self.opts.clone();
+        options.existing = true;
+        options.profile = self.profile.clone();
+        self.instance += 1;
+        let worker = self.hub.window(self.instance, 1);
+        let panel = self.panel.clone();
+        #[cfg(windows)]
+        if let Some(empty) = self.empty.take() {
+            let next = AnyWindowHandle::from(empty).update(cx, |_, w, cx| {
+                w.replace_root(cx, |w, cx| {
+                    let mut view = Desktop::new(options, worker, w, cx);
+                    view.attach(panel, action);
+                    view
+                });
+                if !testing {
+                    if !platform::visible(w, true) {
+                        return false;
+                    }
+                    w.activate_window();
+                }
+                true
+            });
+            if !next.unwrap_or(false) {
+                return false;
+            }
+            self.remember(empty);
+            if !testing {
+                cx.update(|a| a.activate(true))
+            }
+            return true;
+        }
+        let open = cx.update(|app| {
+            let display = app.primary_display();
+            let available = display.as_ref().map(|d| d.visible_bounds());
+            let normal = size(px(1180.), px(800.));
+            let bounds = available.map_or_else(
+                || Bounds::centered(None, normal, app),
+                |area| {
+                    let width = normal.width.min(area.size.width);
+                    let height = normal.height.min(area.size.height);
+                    let offset = px(((self.instance - 1) % 6) as f32 * 24.);
+                    let x = area.size.width - width;
+                    let y = area.size.height - height;
+                    Bounds {
+                        origin: area.origin
+                            + point((x * 0.5 + offset).min(x), (y * 0.5 + offset).min(y)),
+                        size: size(width, height),
+                    }
+                },
+            );
+            let setup = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(420.), px(420.))),
+                show: !testing,
+                focus: !testing,
+                ..Default::default()
+            };
+            app.open_window(setup, move |w, cx| {
+                w.set_window_title("Stolz AI");
+                cx.new(|cx| {
+                    let mut view = Desktop::new(options, worker, w, cx);
+                    view.attach(panel, action);
+                    view
+                })
+            })
+        });
+        let Ok(view) = open.await else { return false };
+        #[cfg(feature = "lab")]
+        if self.opts.scenario == "windows" {
+            // Hidden GPUI surfaces start at 1×1 until their first resize event.
+            let _ = view.update(cx, |_, w, _| w.resize(size(px(1180.), px(800.))));
+        }
+        self.remember(view);
+        self.inform(cx);
+        if !testing {
+            cx.update(|a| a.activate(true))
+        }
+        true
+    }
+
+    async fn dispatch(&mut self, a: Action, cx: &mut AsyncApp) -> bool {
+        let action = if matches!(a, Action::Menu) {
+            let Some(chosen) = self.native.popup() else {
+                return true;
+            };
+            chosen
+        } else {
+            a
+        };
+        match action {
+            Action::Refresh => self.refresh_windows(cx),
+            Action::Activated(id) => {
+                if let Some(view) = self.windows.iter().copied().find(|h| h.window_id() == id) {
+                    self.remember(view);
+                }
+            }
+            Action::WindowsReady if !self.panel.status.windows => {
+                self.panel.status.windows = true;
+                self.panel.supported = self.native.apply(&self.panel.status);
+                self.inform(cx);
+            }
+            Action::New(target) if self.panel.status.windows => {
+                let action = match target {
+                    Some(v) if v["op"] == "notification" => v,
+                    other => json!({"op":"new-window","target":other}),
+                };
+                if !self.open_window(cx, Some(action)).await {
+                    if let Some(h) = self.view {
+                        let _ = h.update(cx, |d, _, cx| d.window_failed(cx));
+                    }
+                }
+            }
+            Action::Open | Action::Notice(_) | Action::Inbox => {
+                if !self.online {
+                    self.reconnect(cx)
+                }
+                let inbox = || json!({"op":"attention","offset":0});
+                let intent = match action {
+                    Action::Inbox => Some(inbox()),
+                    Action::Notice(id) => Some(
+                        self.notice
+                            .take()
+                            .filter(|(k, _)| *k == id)
+                            .map(|p| p.1)
+                            .unwrap_or_else(inbox),
+                    ),
+                    _ => None,
+                };
+                if intent.is_some() {
+                    self.panel.gap = false
+                }
+                return self.reveal(cx, intent).await;
+            }
+            Action::Exit => {
+                for view in self.windows.iter().rev() {
+                    if view
+                        .update(cx, |d, w, cx| d.confirm_exit(w, cx))
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            #[cfg(windows)]
+            Action::Park(id) => {
+                if let Some(view) = self.windows.iter().copied().find(|h| h.window_id() == id) {
+                    if self.windows.len() > 1 {
+                        self.forget(id);
+                        self.inform(cx);
+                        let _ = view.update(cx, |_, w, _| w.remove_window());
+                        return true;
+                    }
+                    let parked = AnyWindowHandle::from(view)
+                        .update(cx, |_, w, cx| {
+                            if !self.panel.supported.tray || !platform::visible(w, false) {
+                                w.remove_window();
+                                return false;
+                            }
+                            // Discard the workspace, its helper and all subscriptions.
+                            // A blank frame must replace the last rendered task.
+                            w.replace_root(cx, |_, _| EmptySurface);
+                            w.draw(cx).clear(cx);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if parked {
+                        self.forget(id);
+                        self.empty = Some(view);
+                        self.panel.intro = false;
+                    }
+                }
+            }
+            Action::Closed(id) => {
+                #[cfg(windows)]
+                if self.empty.is_some_and(|handle| handle.window_id() == id) {
+                    self.empty = None;
+                }
+                self.forget(id);
+                self.inform(cx);
+                if self.windows.is_empty() {
+                    self.panel.intro = false;
+                    if !self.panel.supported.tray {
+                        return false;
+                    }
+                }
+            }
+            Action::ShellReset => {
+                self.native.reset();
+                self.panel.supported = self.native.apply(&self.panel.status);
+                self.inform(cx);
+                if !self.panel.supported.tray && self.view.is_none() {
+                    return false;
+                }
+            }
+            // Resolution can change while the session is still disconnected.
+            // That is not an unlock or a reason to poll hidden workspaces.
+            #[cfg(windows)]
+            Action::DisplayChanged if !self.panel.suspended => self.recover_positions(cx),
+            Action::Suspend | Action::Resume => {
+                self.panel.suspended = matches!(action, Action::Suspend);
+                self.notice = None;
+                self.inform(cx);
+                if !self.panel.suspended {
+                    #[cfg(windows)]
+                    self.recover_positions(cx);
+                    self.refresh_windows(cx);
+                    if self.online {
+                        self.poll(cx)
+                    } else {
+                        self.reconnect(cx)
+                    }
+                }
+            }
+            Action::Toggle(key) => self.toggle(key, cx),
+            Action::Tick if self.online => self.poll(cx),
+            Action::Reply(reply) => self.reply(reply, cx),
+            Action::PermissionDenied => {
+                self.panel.denied = true;
+                self.inform(cx)
+            }
+            Action::Reconnect => self.reconnect(cx),
+            #[cfg(feature = "lab")]
+            Action::Test(name) => return self.exercise(&name, cx).await,
+            _ => {}
+        }
+        true
+    }
+}
+pub fn run(options: Options) -> bool {
+    use std::{cell::Cell, rc::Rc};
+    let interactive = !options.smoke;
+    let (tx, rx) = async_channel::bounded(64);
+    let mut helper = options.clone();
+    helper.indicator = true;
+    let feed = Worker::new(helper);
+    if !feed.request(json!({"op":"identity"})) {
+        if interactive {
+            platform::start_error();
+        }
+        return false;
+    }
+    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    let reopen = tx.clone();
+    app.on_reopen(move |_| {
+        let _ = reopen.try_send(Action::Open);
+    });
+    #[cfg(target_os = "macos")]
+    platform::prepare(tx.clone());
+    let ok = Rc::new(Cell::new(false));
+    let end = ok.clone();
+    app.run(move |app| {
+        let close = tx.clone();
+        app.on_window_closed(move |_, id| {
+            let _ = close.try_send(Action::Closed(id));
+        })
+        .detach();
+        app.spawn(async move |cx| {
+            let outcome = manage(cx, options, feed, tx, rx).await;
+            if !outcome && interactive {
+                platform::start_error();
+            }
+            end.set(outcome);
+            cx.update(|app| app.quit());
+        })
+        .detach()
+    });
+    ok.get()
+}
+
+async fn manage(
+    cx: &mut AsyncApp,
+    opts: Options,
+    source: Worker,
+    tx: Sender<Action>,
+    rx: async_channel::Receiver<Action>,
+) -> bool {
+    let Ok(data) = source.replies.recv().await else {
+        return false;
+    };
+    let Some(key) = data["value"]
+        .as_str()
+        .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return false;
+    };
+    let native = match platform::Native::new(key, tx.clone()) {
+        Ok(Some(own)) => own,
+        Ok(None) => return true,
+        Err(()) => return false,
+    };
+    let panel = Panel {
+        tx: tx.clone(),
+        status: Status::default(),
+        supported: Capability::default(),
+        intro: true,
+        denied: false,
+        gap: false,
+        suspended: false,
+        multiple: false,
+    };
+    let mut shell = Shell {
+        #[cfg(windows)]
+        empty: None,
+        native,
+        source,
+        hub: Hub::new(opts.clone()),
+        opts,
+        panel,
+        profile: String::new(),
+        sequence: 0,
+        notice: None,
+        view: None,
+        windows: Vec::new(),
+        instance: 0,
+        cycle: 0,
+        busy: false,
+        online: false,
+        request: None,
+        pending: None,
+        #[cfg(feature = "lab")]
+        runs: 0,
+    };
+    // Do not race the service owner against the window's initial read.
+    if !shell.source.request(json!({"op":"pulse","allow":false})) {
+        return false;
+    }
+    let initial = shell.source.replies.recv().await.ok();
+    shell.reply(initial, cx);
+    if !shell.reveal(cx, None).await {
+        return false;
+    }
+    let windows = tx.clone();
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(900))
+                .await;
+            if windows.send(Action::Refresh).await.is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+    let tick = tx.clone();
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(3000))
+                .await;
+            if tick.send(Action::Tick).await.is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+    #[cfg(feature = "lab")]
+    if shell.opts.smoke {
+        // This path is accepted only with the isolated fixture server.
+        if !shell.online {
+            return false;
+        }
+        shell.panel.emit(Action::Test("begin".to_string()));
+    }
+    while let Ok(a) = rx.recv().await {
+        if !shell.dispatch(a, cx).await {
+            break;
+        }
+    }
+    #[cfg(feature = "lab")]
+    if shell.opts.smoke {
+        return shell.runs == u32::MAX;
+    }
+    true
+}
+
+#[cfg(feature = "lab")]
+impl Shell {
+    async fn exercise(&mut self, name: &str, cx: &mut AsyncApp) -> bool {
+        match self.scenario(name, cx).await {
+            Ok(b) => b,
+            Err(error) => {
+                eprintln!("Shell error: {error}");
+                false
+            }
+        }
+    }
+
+    fn test_windows(&mut self, step: &str, cx: &mut AsyncApp) -> Result<Value, &'static str> {
+        use crate::workspace::lab;
+        let mut info = Vec::new();
+        let mut active = Value::Null;
+        for &handle in &self.windows {
+            let item = lab::window_info(handle, cx)?;
+            if self
+                .view
+                .is_some_and(|h| h.window_id() == handle.window_id())
+            {
+                active = item["number"].clone();
+            }
+            info.push(item);
+        }
+        match step {
+            "list" => return Ok(json!({"active":active,"windows":info})),
+            "measure" => (),
+            "new" => self.panel.emit(Action::New(None)),
+            "exit" => self.panel.emit(Action::Exit),
+            _ => {
+                let (index, op) = step.split_once('-').ok_or("lab argument")?;
+                let n: u64 = index.parse().map_err(|_| "lab window index")?;
+                let index = info
+                    .iter()
+                    .position(|row| row["number"] == n)
+                    .ok_or("lab window missing")?;
+                let handle = self.windows[index];
+                match op {
+                    "activate" => self.panel.emit(Action::Activated(handle.window_id())),
+                    "close" => {
+                        #[cfg(windows)]
+                        self.panel.emit(Action::Park(handle.window_id()));
+                        #[cfg(not(windows))]
+                        handle
+                            .update(cx, |_, w, _| w.remove_window())
+                            .map_err(|_| "close")?;
+                    }
+                    "notice" => {
+                        // Exercise the same opaque dispatch path, without requesting OS permissions.
+                        let (key, event) = handle
+                            .update(cx, |d, _, _| {
+                                (d.task["id"].clone(), d.task["event"].clone())
+                            })
+                            .map_err(|_| "notice origin")?;
+                        if !event.is_string() {
+                            return Err("unavailable lab event");
+                        }
+                        self.sequence += 1;
+                        self.notice = Some((
+                            self.sequence,
+                            json!({"op":"notification","profile":self.profile,
+                            "id":key,"event":event}),
+                        ));
+                        self.panel.emit(Action::Notice(self.sequence));
+                    }
+                    _ => {
+                        lab::window_step(handle, cx, op, self.opts.lab.as_ref().ok_or("lab path")?)?
+                    }
+                }
+            }
+        }
+        Ok(Value::Null)
+    }
+
+    async fn scenario(&mut self, name: &str, cx: &mut AsyncApp) -> Result<bool, &'static str> {
+        let folder = self.opts.lab.clone().ok_or("lab")?;
+        if name == "begin" {
+            if !self.panel.supported.tray {
+                return Err("tray unavailable");
+            }
+            let view = self.view.ok_or("window")?;
+            self.test_ready(view, cx).await?;
+            std::fs::write(
+                folder.join("ready"),
+                format!("{}", self.panel.supported.shortcut),
+            )
+            .map_err(|_| "ready")?;
+            let tx = self.panel.tx.clone();
+            let period = match self.opts.scenario.as_str() {
+                "quiet" | "background" => 1000,
+                "windows" => 16,
+                "cycles" => 18,
+                _ => 75,
+            };
+            cx.spawn(async move |cx| {
+                for _ in 0..(2_900_000 / period) {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(period))
+                        .await;
+                    let command = folder.join("command");
+                    if let Ok(msg) = std::fs::read_to_string(&command)
+                        && !msg.is_empty()
+                    {
+                        if std::fs::remove_file(&command).is_err() {
+                            continue;
+                        }
+                        let quiet = msg == "mw-measure";
+                        if tx.send(Action::Test(msg)).await.is_err() {
+                            return;
+                        }
+                        if quiet {
+                            // Exclude the lab command file poller from the short idle sample.
+                            cx.background_executor()
+                                .timer(Duration::from_millis(13_200))
+                                .await;
+                        }
+                    }
+                    if tx.is_closed() {
+                        return;
+                    }
+                }
+                let _ = tx.send(Action::Test("timeout".into())).await;
+            })
+            .detach();
+            return Ok(true);
+        }
+        let mut info = Value::Null;
+        match name {
+            "close" => {
+                let view = self.view.ok_or("window")?;
+                #[cfg(windows)]
+                self.panel.emit(Action::Park(view.window_id()));
+                #[cfg(not(windows))]
+                view.update(cx, |_, w, _| w.remove_window())
+                    .map_err(|_| "close")?;
+            }
+            "show" => {
+                let begin = std::time::Instant::now();
+                if !self.reveal(cx, None).await {
+                    return Err("reopen");
+                }
+                self.test_ready(self.view.ok_or("view")?, cx).await?;
+                info = json!({"seconds":begin.elapsed().as_secs_f64()});
+                self.runs += 1;
+            }
+            "pulse" => self.poll(cx),
+            "toggle" => self.toggle("notifications", cx),
+            "keys" => self.toggle("shortcut", cx),
+            #[cfg(windows)]
+            "suspend" | "resume" => platform::test_event(name == "resume"),
+            #[cfg(windows)]
+            "display" => platform::test_display(),
+            #[cfg(target_os = "macos")]
+            "suspend" => self.panel.emit(Action::Suspend),
+            #[cfg(target_os = "macos")]
+            "resume" => self.panel.emit(Action::Resume),
+            "hotkey" => platform::test_hotkey(),
+            "refresh" => self.panel.emit(Action::ShellReset),
+            "toast" => platform::test_notice(),
+            "inspect" => {
+                if let Some(view) = self.view {
+                    info=view.update(cx,|d,_,cx|json!({"loaded":d.draft_loaded,
+                        "text":d.editor.read(cx).value,"id":d.task["id"],"question":d.task["question"]["id"],
+                        "offline":d.offline})).map_err(|_|"inspect")?;
+                }
+            }
+            "quit" => {
+                self.runs = u32::MAX;
+                self.panel.emit(Action::Exit);
+            }
+            _ if self.opts.scenario == "windows" && name.starts_with("mw-") => {
+                info = self.test_windows(&name[3..], cx)?;
+            }
+            _ => return Err("unknown lab command"),
+        }
+        let value = json!({"name":name,"info":info,"view":self.view.is_some(),"online":self.online,
+            "shortcut":self.panel.supported.shortcut,"tray":self.panel.supported.tray,"counts":self.panel.status.counts,
+            "notice":self.notice.is_some(),"enabled":self.panel.status.notify,"suspended":self.panel.suspended});
+        std::fs::write(folder.join("result.tmp"), value.to_string()).map_err(|_| "test result")?;
+        std::fs::rename(folder.join("result.tmp"), folder.join("result.json"))
+            .map_err(|_| "ack")?;
+        Ok(true)
+    }
+
+    async fn test_ready(
+        &self,
+        view: WindowHandle<Desktop>,
+        cx: &mut AsyncApp,
+    ) -> Result<(), &'static str> {
+        for _ in 0..350 {
+            if view
+                .update(cx, |state, w, cx| {
+                    state.draft_loaded
+                        && state.editor.read(cx).enabled
+                        && state.editor.read(cx).focus.is_focused(w)
+                })
+                .map_err(|_| "lost")?
+            {
+                AnyWindowHandle::from(view)
+                    .update(cx, |_, w, cx| w.draw(cx).clear(cx))
+                    .map_err(|_| "draw")?;
+                return Ok(());
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(30))
+                .await
+        }
+        Err("no editor")
+    }
+}
