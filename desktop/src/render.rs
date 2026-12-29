@@ -1220,6 +1220,7 @@ impl Render for Desktop {
         let low = w.viewport_size().height < px(590. * s);
         let mut root = row()
             .id("workspace")
+            .track_focus(&self.workspace_focus)
             .role(Role::Application)
             .aria_label("Stolz AI")
             .font_family(if cfg!(target_os = "macos") {

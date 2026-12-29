@@ -111,7 +111,82 @@ def browser(local, job):
         conn.close()
 
 
-def exercise(file, directory):
+def has_picture(data):
+    # Reject black frames, a flat background and window decorations alone.
+    if len(data) != 96 * 60 * 3:
+        return False
+    pixels = list(zip(data[0::3], data[1::3], data[2::3]))
+    return (sum(1 for r, g, b in pixels if g > 85 and g - r > 20 and b > 60) >= 5
+            and sum(1 for r, g, b in pixels if max(r, g, b) < 70) >= 1000
+            and len(set(pixels)) >= 60)
+
+
+def visible_x11(program, root, env, home):
+    """Run only on the dedicated Xvfb display with its own window manager."""
+    with subprocess.Popen(
+        [*program, "--existing", "--home", home], cwd=root,
+        stdin=subprocess.DEVNULL, env=env,
+    ) as client:
+        try:
+            until = time.monotonic() + 30
+            while time.monotonic() < until and client.poll() is None:
+                found = subprocess.run(
+                    ["xdotool", "search", "--onlyvisible", "--name", "Stolz AI$"],
+                    capture_output=True, timeout=4,
+                ).stdout.split()
+                if len(found) == 1 and found[0].isdigit():
+                    window = found[0].decode("ascii")
+                    frame = subprocess.run(
+                        ["import", "-silent", "-window", window, "-resize", "96x60!",
+                         "-depth", "8", "rgb:-"],
+                        capture_output=True, timeout=6,
+                    )
+                    if frame.returncode == 0 and has_picture(frame.stdout):
+                        subprocess.run(
+                            ["xdotool", "windowactivate", "--sync", window, "key", "alt+F4"],
+                            check=True, timeout=5,
+                        )
+                        require(client.wait(timeout=12) == 0, "Window did not close normally.")
+                        print("X11: visible application frame and Alt+F4 passed.", flush=True)
+                        return
+                time.sleep(0.25)
+            raise RuntimeError("No visible application frame on the isolated X11 display.")
+        finally:
+            if client.poll() is None:
+                client.kill()
+
+
+def check_window(program, root, env, home):
+    with subprocess.Popen(
+        [*program, "--smoke", "--home", home], cwd=root,
+        stdin=subprocess.DEVNULL, env=env, **trial.hidden(),
+    ) as child:
+        try:
+            require(child.wait(timeout=75) == 0, "Native window check failed.")
+        except subprocess.TimeoutExpired:
+            if sys.platform == "darwin" and os.environ.get("GITHUB_ACTIONS") == "true":
+                # Report only call-site categories from this synthetic process.
+                from contextlib import suppress
+                with suppress(OSError, subprocess.SubprocessError):
+                    report = subprocess.run(
+                        ["/usr/bin/sample", str(child.pid), "1", "-mayDie", "-file", root / "trace"],
+                        timeout=8, capture_output=True,
+                    )
+                    if report.returncode == 0:
+                        trace = (root / "trace").read_text("utf-8", errors="replace")
+                        main = trace.partition("Call graph:")[2].split("Thread_", 2)
+                        for name in ("Metal", "NSAlert", "runModal", "runMode", "NSApplication",
+                                     "gpui", "stolz_", "dispatch_sync", "dispatch_semaphore",
+                                     "CVDisplayLink", "mach_msg", "pthread"):
+                            if len(main) > 1 and name in main[1]:
+                                print("Main thread sample:", name, flush=True)
+            raise
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def exercise(file, directory, *, x11=False):
     root = directory.resolve(strict=True)
     env = environment(root)
     home, job = profile(root)
@@ -151,11 +226,9 @@ def exercise(file, directory):
             )
             browser(owner, job)
             print("Embedded runtime, saved job, owner, browser and version isolation passed.", flush=True)
-            subprocess.run(
-                [*program, "--smoke", "--home", home],
-                check=True, cwd=root, timeout=60, stdin=subprocess.DEVNULL,
-                env=env, **trial.hidden(),
-            )
+            check_window(program, root, env, home)
+            if x11:
+                visible_x11(program, root, env, home)
             require(owner.call("ping")["version"] == VERSION, "Service changed after window exit.")
             state = json.loads(cli("--home", home, "show", job))
             require(state["current"]["state"] == "done" and len(state["tasks"]) == 1,
@@ -215,7 +288,7 @@ def main():
     require(os.environ["GITHUB_REF_NAME"] == "packaging/" + VERSION, "Wrong release.")
     file = select(Path("incoming"), os.environ["EXPECTED"], os.environ["EXTENSION"])
     with tempfile.TemporaryDirectory() as test:
-        exercise(file, Path(test))
+        exercise(file, Path(test), x11=sys.argv[1:] == ["--x11"])
     destination = Path("accepted")
     destination.mkdir()
     file.rename(destination / file.name)

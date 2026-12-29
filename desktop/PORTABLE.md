@@ -14,7 +14,9 @@
 
 ## Linux x64
 
-Для окна нужны графический сеанс X11 или Wayland, драйвер Vulkan, системные библиотеки для клавиатуры и шрифты. Разрешите выполнение файла командой `chmod +x Stolz-AI-linux-x64.AppImage` и запустите `./Stolz-AI-linux-x64.AppImage`. Для терминала добавьте `--cli`, например `./Stolz-AI-linux-x64.AppImage --cli status`.
+Для окна нужны графический сеанс X11 или Wayland, системные библиотеки для клавиатуры и шрифты. Графический клиент использует аппаратное ускорение Vulkan или OpenGL через EGL. Для X11 без аппаратного ускорения установите EGL и программный драйвер OpenGL. В Debian и Ubuntu нужны пакеты `libegl1`, `libegl-mesa0`, `libgles2` и `libgl1-mesa-dri`. В Wayland нужен совместимый драйвер Vulkan.
+
+Разрешите выполнение файла командой `chmod +x Stolz-AI-linux-x64.AppImage` и запустите `./Stolz-AI-linux-x64.AppImage`. Для терминала добавьте `--cli`, например `./Stolz-AI-linux-x64.AppImage --cli status`.
 
 AppImage сохраняет файлы приложения в `$XDG_DATA_HOME/stolz-ai/applications`, по умолчанию в `~/.local/share/stolz-ai/applications`. Так служба продолжает работать после закрытия окна. У каждой сборки отдельная папка. Старую папку можно удалить после остановки старой версии.
 

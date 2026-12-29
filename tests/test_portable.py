@@ -139,6 +139,15 @@ class Portable(unittest.TestCase):
                 self.assertEqual(check.call_count, 1)
             self.assertEqual([f.suffix for f in stage.glob("portable-*/*")], [".gz"])
 
+    def test_x11_rejects_empty_or_uniform_graphics(self):
+        from desktop.accept import has_picture
+
+        self.assertFalse(has_picture(b""))
+        self.assertFalse(has_picture(bytes([0, 0, 0]) * (96 * 60)))
+        self.assertFalse(has_picture(bytes([25, 30, 32]) * 4000 + bytes([98, 224, 189]) * 1760))
+        color = b"".join(bytes((40, 100 + i, 80)) for i in range(80))
+        self.assertTrue(has_picture(bytes([25, 30, 32]) * (96 * 60 - 80) + color))
+
     def test_select_a_single_format_for_this_architecture(self):
         from desktop import accept
 

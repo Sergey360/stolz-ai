@@ -18,6 +18,34 @@ use std::{
 };
 use workspace::Desktop;
 
+// Some versions of Mesa's software Vulkan driver present only black frames
+// on X11. Keep hardware drivers available, letting GPUI use EGL when only
+// software rendering is available. Preserve any explicit driver selection.
+#[cfg(target_os = "linux")]
+fn configure_renderer() {
+    use std::{env, os::unix::process::CommandExt, process::Command};
+    const CONTROLS: &[&str] = &[
+        "VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES",
+        "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE", "GPUI_DEVICE_ID",
+    ];
+    if env::var_os("DISPLAY").is_none_or(|value| value.is_empty())
+        || env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
+        || env::var_os("WAYLAND_SOCKET").is_some()
+        || CONTROLS.iter().any(|key| env::var_os(key).is_some())
+    {
+        return;
+    }
+    // Limit this choice to the GUI process. Re-exec rather than mutating the
+    // environment in a process which may already have native library threads.
+    if let Ok(exe) = env::current_exe() {
+        let _ = Command::new(exe)
+            .args(env::args_os().skip(1))
+            .env("VK_LOADER_DRIVERS_DISABLE", "lvp_icd*")
+            .env("STOLZ_GUI_RENDERER", "auto")
+            .exec();
+    }
+}
+
 fn main() {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--web") {
         bundle::launch(2);
@@ -25,6 +53,8 @@ fn main() {
     let Some(options) = Options::from_args() else {
         std::process::exit(64)
     };
+    #[cfg(target_os = "linux")]
+    configure_renderer();
     let checking = options.smoke;
     #[cfg(feature = "lab")]
     let system = matches!(

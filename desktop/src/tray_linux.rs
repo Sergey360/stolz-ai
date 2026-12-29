@@ -8,7 +8,8 @@ use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::fd::AsRawFd;
 
 pub fn start_error() {
-    eprintln!("Stolz AI: cannot start the window. Check the profile, display and installed runtime.");
+    eprintln!("Stolz AI: cannot start the window. Check the profile, display and graphics drivers. \
+               On X11 without a GPU, install EGL and Mesa OpenGL. Use --web to open in a browser.");
 }
 
 fn same_user(stream: &UnixStream) -> bool {

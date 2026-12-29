@@ -104,6 +104,12 @@ impl Drop for Link {
 impl Link {
     fn open(options: &Options) -> Option<Self> {
         let (mut cmd, resources) = crate::bundle::command()?;
+        #[cfg(target_os = "linux")]
+        if std::env::var("STOLZ_GUI_RENDERER").as_deref() == Ok("auto")
+            && std::env::var("VK_LOADER_DRIVERS_DISABLE").as_deref() == Ok("lvp_icd*")
+        {
+            cmd.env_remove("VK_LOADER_DRIVERS_DISABLE").env_remove("STOLZ_GUI_RENDERER");
+        }
         cmd.arg("--window-io")
             .current_dir(&resources)
             .stdin(Stdio::piped())

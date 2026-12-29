@@ -11,7 +11,7 @@
 | Система | Дополнительные инструменты | Проверка из корня проекта | Сборка |
 | --- | --- | --- | --- |
 | Windows 11 x64 | MSVC для x64 и Windows SDK с `fxc.exe` | `.\Build-Desktop.cmd --check` | `.\Build-Desktop.cmd` |
-| Linux x64 | Компилятор C, pkg-config, X11, Wayland, xkbcommon и Vulkan | `python3 -m desktop.build --check` | `python3 -m desktop.build` |
+| Linux x64 | Компилятор C, pkg-config, X11, Wayland, xkbcommon и графические библиотеки Vulkan или EGL/OpenGL | `python3 -m desktop.build --check` | `python3 -m desktop.build` |
 | macOS на Apple silicon или Intel | Полный Xcode, SDK macOS, `metal` и `metallib` | `sh Build-Desktop.command --check` | `sh Build-Desktop.command` |
 
 ### Зависимости

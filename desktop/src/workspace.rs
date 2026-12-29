@@ -94,6 +94,7 @@ pub struct Desktop {
     event_intent: Option<Value>,
     quit_after: bool,
     records: Option<Value>,
+    workspace_focus: FocusHandle,
     record_focus: FocusHandle,
     erase: bool,
 }
@@ -153,9 +154,12 @@ impl Desktop {
             event_intent: None,
             quit_after: false,
             records: None,
+            workspace_focus: cx.focus_handle(),
             record_focus: cx.focus_handle().tab_stop(true),
             erase: false,
         };
+        // An empty profile has no editor to receive the first Tab key.
+        w.focus(&instance.workspace_focus, cx);
         cx.subscribe_in(&instance.editor, w, |this, _, event, w, cx| match event {
             Edit::Changed => this.edited(w, cx),
             Edit::Submit => this.submit(w, cx),

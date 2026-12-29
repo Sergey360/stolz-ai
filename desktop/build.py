@@ -382,7 +382,7 @@ def package(folder, triple, binary, packages, inputs, *, rust_version=None, port
                 "minimumOS": "Windows 11 x64"
                 if triple.endswith("-msvc")
                 else "macOS with Metal" if triple.endswith("-darwin")
-                else "Linux x64 with X11 or Wayland and Vulkan",
+                else "Linux x64 with X11 or Wayland and Vulkan or EGL/OpenGL",
                 "framework": "GPUI 0.3.0",
                 "localController": "Stolz.pyz",
             },

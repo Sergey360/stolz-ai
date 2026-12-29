@@ -439,7 +439,9 @@ impl Shell {
             let setup = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(420.), px(420.))),
-                show: !testing,
+                // The portable acceptance run needs a mapped window. Only
+                // internal lab scenarios deliberately use hidden surfaces.
+                show: !testing || cfg!(all(feature = "portable", not(feature = "lab"))),
                 focus: !testing,
                 ..Default::default()
             };
@@ -628,6 +630,9 @@ pub fn run(options: Options) -> bool {
         }
         return false;
     }
+    if options.smoke {
+        eprintln!("Desktop check: starting the native platform.");
+    }
     let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
     let reopen = tx.clone();
     app.on_reopen(move |_| {
@@ -674,7 +679,7 @@ async fn manage(
     };
     let native = match platform::Native::new(key, tx.clone()) {
         Ok(Some(own)) => own,
-        Ok(None) => return true,
+        Ok(None) => return !opts.smoke,
         Err(()) => return false,
     };
     let panel = Panel {
@@ -715,6 +720,9 @@ async fn manage(
     }
     let initial = shell.source.replies.recv().await.ok();
     shell.reply(initial, cx);
+    if shell.opts.smoke {
+        eprintln!("Desktop check: opening the task window.");
+    }
     if !shell.reveal(cx, None).await {
         return false;
     }
@@ -722,9 +730,11 @@ async fn manage(
     if shell.opts.smoke {
         // Exercise the real activation path, panel, shared window worker and close event.
         let Some(view) = shell.view else { return false };
+        eprintln!("Desktop check: loading the saved draft.");
         if !shell.online || !verify_portable_window(view, cx).await {
             return false;
         }
+        eprintln!("Desktop check: closing the window.");
         if view.update(cx, |_, w, _| w.remove_window()).is_err() {
             return false;
         }
@@ -788,6 +798,8 @@ async fn manage(
 async fn verify_portable_window(handle: WindowHandle<Desktop>, cx: &mut AsyncApp) -> bool {
     let start = std::time::Instant::now();
     let raw = AnyWindowHandle::from(handle);
+    let frame = std::rc::Rc::new(std::cell::Cell::new(false));
+    let mut requested = false;
     let _ = raw.update(cx, |_, w, _| w.resize(size(px(1180.), px(800.))));
     while start.elapsed() < Duration::from_secs(15) {
         cx.background_executor()
@@ -809,16 +821,25 @@ async fn verify_portable_window(handle: WindowHandle<Desktop>, cx: &mut AsyncApp
         if lost {
             break;
         }
-        if ready {
-            let rendered = raw
-                .update(cx, |_, w, cx| {
-                    w.draw(cx).clear(cx);
-                    w.viewport_size().width > px(400.)
-                })
-                .unwrap_or(false);
-            if rendered {
-                return true;
-            }
+        if ready && frame.get() {
+            return true;
+        }
+        if ready && !requested {
+            let ack = frame.clone();
+            requested = raw.update(cx, |_, w, cx| {
+                if !w.is_visible() || w.viewport_size().width <= px(400.) {
+                    return false;
+                }
+                w.draw(cx).clear(cx);
+                // A draw alone builds the scene without exercising presentation.
+                // Keep the native window open through the next two frame callbacks.
+                w.on_next_frame(move |w, _| {
+                    w.on_next_frame(move |w, _| ack.set(w.is_visible()));
+                    w.refresh();
+                });
+                w.refresh();
+                true
+            }).unwrap_or(false);
         }
     }
     false
