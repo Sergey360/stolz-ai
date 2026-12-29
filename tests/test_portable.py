@@ -27,6 +27,8 @@ class Portable(unittest.TestCase):
             dest.mkdir()
             program, pyz = build.package(dest, triple, binary, [], [], portable=True)
             data = pyz.parent
+            if label.startswith("macos-"):
+                self.assertTrue((data / "stolz.icns").is_file())
             self.assertTrue(program.is_file())
             self.assertEqual(program.suffix, ".exe" if label == "windows-x64" else "")
             self.assertFalse((data / "python.txt").exists())
@@ -143,6 +145,10 @@ class Portable(unittest.TestCase):
         menu = (build.ROOT / "desktop/platform/menubar.m").read_text("utf-8")
         self.assertNotRegex(menu, r"applicationIconImage|iconForFile:|iconForURL:")
         self.assertIn("image.template = YES", menu)
+        claim = menu.split("int32_t stolz_claim(", 1)[1].split("return 1;", 1)[0]
+        self.assertIn('URLForResource:@"stolz" withExtension:@"icns"', claim)
+        self.assertIn("initWithData:artwork", claim)
+        self.assertIn("[NSApp setApplicationIconImage:icon]", claim)
 
     def test_profile_contains_a_real_format_10_plan(self):
         from desktop import accept

@@ -148,6 +148,14 @@ int32_t stolz_claim(const char *identity) {
         [bus postNotificationName:name object:nil userInfo:nil deliverImmediately:YES];
         return 0;
     }
+    // GPUI asks AppKit about window tabs even for the first single window.
+    // AppKit would resolve the tab's default app image via IconServices on
+    // the main thread. Supply the actual bundled artwork before any window.
+    NSURL *resource = [NSBundle.mainBundle URLForResource:@"stolz" withExtension:@"icns"];
+    NSData *artwork = resource ? [NSData dataWithContentsOfURL:resource] : nil;
+    NSImage *icon = artwork ? [[NSImage alloc] initWithData:artwork] : nil;
+    if (icon.isValid) [NSApp setApplicationIconImage:icon];
+
     panel.wakeName = name;
     [bus addObserver:panel selector:@selector(reopen:) name:name object:nil
          suspensionBehavior:NSNotificationSuspensionBehaviorCoalesce];
