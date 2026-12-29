@@ -1,4 +1,5 @@
 import { apiSettings } from "./api-models.js";
+import { teamSettings } from "./teams.js";
 import { l, language, number, date, available } from "./locale.js";
 import {
   $,
@@ -353,8 +354,9 @@ function capture() {
   } else if (tab === "window") draft.window = readWindow();
 }
 function render() {
-  const pages = once ? ["general", "roles", "window"] : ["general", "roles", "apiModels", "window", "runtime"];
+  const pages = once ? ["general", "roles", "window"] : ["general", "roles", "teams", "apiModels", "window", "runtime"];
   if (tab === "apiModels") return apiSettings(tabs(pages));
+  if (tab === "teams") return teamSettings(tabs(pages));
   dialog(
     l(once ? "options" : "settings"),
     tabs(pages) + { general, roles, window: () => windowForm(draft.window), runtime }[tab](),
@@ -384,7 +386,7 @@ export function settings(forTask = false, page = "general") {
 hooks.relabel = () => {
   const modal = $("#modal");
   if (!modal.open) return;
-  if (["confirm", "api"].includes(modal.dataset.kind)) {
+  if (["confirm", "api", "team"].includes(modal.dataset.kind)) {
     // Closing a safety prompt is preferable to keeping a stale consent action live.
     delete actions.confirm;
     close();
@@ -402,6 +404,7 @@ hooks.relabel = () => {
     feedback(l("savedElsewhere"));
   }
 };
+hooks.teamOptions = () => settings(false, "teams");
 actions.apiOptions = () => settings(false, "apiModels");
 actions.settingsTab = (el) => {
   capture();

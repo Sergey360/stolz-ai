@@ -32,6 +32,7 @@ import {
 } from "./widgets.js";
 import { clearView, connectDraft, expand, fit, flush, prepareRemoval, forgetRemoved, protectInput } from "./drafts.js";
 import { agentLabel, contextDialog, drawShortcutOffer, settings, routeText, modelText } from "./settings.js";
+import { teamButton, selectedTeam, pickTeam } from "./teams.js";
 import { changePicker } from "./plans.js";
 import {
   destination, fold, isFolded, paintNumber, registerWindow, rememberView, showEvent, windowAction, updateWindowActions,
@@ -843,7 +844,8 @@ function form() {
           )
           .join("")) +
     gap +
-    (s.reviewer?.enabled && ["code", "agent"].includes(m)
+    teamButton() +
+    (!s.team && s.reviewer?.enabled && ["code", "agent"].includes(m)
       ? button("reviewOptions", l("codeReview") + " · " +
           modelText(s.reviewer.model) + " · " + s.reviewer.rounds, "check", "cut reviewTag")
       : "") +
@@ -937,6 +939,7 @@ async function newRequest(goal) {
     auto = mode === "agent",
     s = setting();
   if (c.reviewRecipient) throw Error(l("agentDraft"));
+  if (s.team && !selectedTeam()) throw Error(l("teamStale"));
   if (mode === "code" && !parts(c.write).length) throw Error(l("write") + " · " + l("relative"));
   if (mode === "document" && !c.note?.trim()) throw Error(l("note"));
   if (
@@ -1152,12 +1155,14 @@ function refresh(force = false, switched = false) {
       "disabled",
       "pendingTrees",
       "connections",
+      "teams",
       "shortcutOffer",
       "limit",
       "maxRestarts",
       "turnSeconds",
     ])
       if (key in batch) s[key] = batch[key];
+    if (batch.teams && !state.current && state.override?.team && !selectedTeam()) form();
     cursor = batch.cursor;
     if (batch.navigation && batch.navigation.revision >= state.navigation.revision)
       state.navigation = batch.navigation;
@@ -1295,7 +1300,7 @@ hooks.stop = () => {
 };
 $("#fresh").onclick = safe(() => fresh(state.project));
 $("#inspect").onclick = () => details();
-$("#profile").onclick = () => (state.current ? details("sessionInfo") : settings(true));
+$("#profile").onclick = () => (state.current ? details("sessionInfo") : state.override?.team ? pickTeam() : settings(true));
 $("#ctx").onclick = contextDialog;
 $("#currentState").onclick = () => (state.current ? details() : settings());
 document.addEventListener("keydown", (event) => {

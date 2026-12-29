@@ -136,8 +136,11 @@ def snapshot(app, data):
             state["attention"] = store.attention_counts()
         if full or None in changes:
             p, _ = policy(app.home)
+            from . import teams
+
             state.update(
                 settings=preferences.get(store),
+                teams=teams.summary(store),
                 shortcutOffer=shortcuts.offered(app.home, app.argv),
                 navigation=preferences.groups(store),
                 version=VERSION,

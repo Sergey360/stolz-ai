@@ -2735,3 +2735,178 @@ body:has(#formTop .promptBox) #shortcutOffer:not([hidden]) {
   #windowNumber { min-width: 20px; min-height: 21px; padding: 2px 4px; }
   #top h1 { min-width: 0; }
 }
+
+/* Team editor and the run's fixed list of recipients. */
+#modal[data-kind="team"] {
+  width: min(788px, calc(100% - 24px));
+}
+#modal[data-kind="team"] .field {
+  min-width: 0;
+  margin-block: 0;
+}
+.teamLine,
+.teamSummary {
+  padding: 16px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.teamSummary {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  gap: 8px;
+}
+.teamSummary > .ico,
+.teamRoleHead > .ico {
+  color: var(--green);
+  margin-top: 3px;
+}
+.teamSummary .plainRow {
+  border: none;
+  padding: 3px 0;
+}
+.teamLine p,
+.teamSummary p {
+  margin-block: 6px;
+}
+#teamMembers {
+  display: grid;
+  grid-template-columns: 212px minmax(0, 1fr);
+  margin-block: 18px 12px;
+  min-height: 355px;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+}
+.teamRoles {
+  padding: 9px;
+  background: var(--pane);
+  border-radius: 14px 0 0 14px;
+  border-right: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.teamRole {
+  display: flex;
+  align-items: flex-start;
+  text-align: left;
+  font-size: 13px;
+  padding: 12px 10px;
+  gap: 8px;
+  border: 1px solid transparent;
+  white-space: normal;
+  height: auto;
+  border-radius: 9px;
+  line-height: 1.35;
+}
+.teamRole > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.teamRole small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.teamRole > .ico:last-child {
+  color: var(--green);
+  width: 14px;
+}
+.teamRole[aria-pressed="true"] {
+  color: var(--green);
+  border-color: var(--edge);
+  background: var(--bg);
+  box-shadow: var(--shadow);
+}
+.teamRoleHead {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+#modal .teamRoleHead h3 {
+  margin: 0;
+}
+.teamPanel {
+  min-width: 0;
+  padding: 20px;
+}
+.teamPanel p {
+  margin: 8px 0 14px;
+}
+.teamPanel .subButton {
+  height: auto;
+  white-space: normal;
+  text-align: left;
+}
+.teamPanel .grid {
+  margin: 14px 0 8px;
+}
+.teamPanel .grid > :only-child {
+  grid-column: 1 / -1;
+}
+.teamPanel #memberCap {
+  max-width: 140px;
+}
+.teamActivity {
+  margin: 14px 0;
+  font-size: 14px;
+}
+.teamActivity details {
+  margin-top: 12px;
+  color: var(--muted);
+}
+.teamActivity summary {
+  cursor: pointer;
+}
+.teamActivity .subButton,
+.teamActivity .subButton span,
+.teamChoice > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.teamText {
+  margin: 12px 0;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+#modal[data-kind="team"] #noteText {
+  font-family: var(--font);
+}
+#modal[data-kind="team"] .choice {
+  overflow-wrap: anywhere;
+}
+.modeRow > button.teamChoice {
+  max-width: 194px;
+}
+#modal[data-kind="team"] .dbody {
+  container: roster / inline-size;
+}
+@container roster (max-width: 540px) {
+  #teamMembers {
+    display: block;
+  }
+  .teamRoles {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    border-radius: 14px 14px 0 0;
+  }
+  .teamRole {
+    gap: 5px;
+    padding: 8px;
+    font-size: 12px;
+  }
+  .teamRole .ico:last-child {
+    display: none;
+  }
+  .teamPanel {
+    padding: 14px;
+  }
+}

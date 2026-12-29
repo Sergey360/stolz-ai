@@ -383,7 +383,9 @@ class Steps:
     def material(self, t, prompt=None):
         link = (t.get("delivery") or {}).get("material")
         if not link:
-            return None
+            from . import role_calls
+
+            return role_calls.material(t)
         with self.store.mutex:
             self.app.guard(t)
             try:

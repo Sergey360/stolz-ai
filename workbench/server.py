@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
 
-from . import VERSION, conversation, planning, views, window, workspace
+from . import VERSION, conversation, planning, teams, views, window, workspace
 from .engine import safe_error
 from .features import project_info
 from .giga import check_cli_dialog, check_dialog, probe, wire
@@ -39,6 +39,7 @@ PUBLIC = {
             "markdown",
             "settings",
             "api-models",
+            "teams",
             "views",
             "open-view",
             "widgets",
@@ -154,6 +155,8 @@ def details(app, key, *, paged=False):
 
     data["turn"] = turns.public(t, policy(app.home)[0])
     data["apiSteps"] = app.api_steps.activity(key)
+    if t.get("team"):
+        data["team"] = teams.task_view(t)
 
     if t.get("reviewStep"):
         data["reviewStep"] = review.public(t)
@@ -295,6 +298,8 @@ def api(server, method, data):
 
 def dispatch(server, method, data):
     app = server.app
+    if method == "teams" or method.startswith("team-"):
+        return teams.handle(app, method, data)
     if method.startswith("api-"):
         return app.api_steps.handle(method, data)
     if method == "terminal":

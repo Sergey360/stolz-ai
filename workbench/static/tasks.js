@@ -29,6 +29,7 @@ import {
   warn,
 } from "./widgets.js";
 import { apiBar } from "./api-models.js";
+import { teamActivity, roleSummary } from "./teams.js";
 import { markdown } from "./markdown.js";
 import { agentLabel, modeLabel, modelText, routeText, capabilities, reading } from "./settings.js";
 import { planSummary, criteriaList } from "./plans.js";
@@ -318,7 +319,7 @@ const reviewStates = {
   accepted: "reviewAccepted", held: "reviewHeld", manual: "reviewManual",
 };
 function reviewTitle(step) {
-  return [l("reviewRound") + " " + number(step.round), l(reviewStates[step.state]),
+  return [step.recipient?.label, l("reviewRound") + " " + number(step.round), l(reviewStates[step.state]),
     step.model?.id].filter(Boolean).join(" · ");
 }
 function reviewRound(step, names) {
@@ -598,6 +599,7 @@ export async function renderTask({ switching = false, pin = false } = {}) {
       ? hint(l("reviewDraft")) : "") +
     (t.result ? resultTools(t) : "") +
     apiBar(t) +
+    teamActivity(t) +
     reviewCard(t) +
     (t.revision > 1 ? button("results", l("earlierResults"), "archive", "historyLink") : "") +
     '<div class="notices" role="status">' +
@@ -667,7 +669,7 @@ document.addEventListener("selectionchange", () => {
     !s.toString().trim();
 });
 document.addEventListener("mousedown", (e) => {
-  if (e.target.closest("#extract, [data-act=apiCompose]")) e.preventDefault();
+  if (e.target.closest("#extract, [data-act=apiCompose], [data-act=teamDocument]")) e.preventDefault();
 });
 
 function memory(p) {
@@ -835,12 +837,12 @@ function route(t) {
     datum(l("mode"), l(t.mode)) +
     (t.route === "auto" ? warn(l("scopeAuto")) : "") +
     datum(l("session"), t.sessionHint ? t.sessionHint + "…" : l("noSession")) +
-    (t.route === "manual"
+    (t.team ? roleSummary(t.team, t) : t.route === "manual"
       ? hint(l("noAgent"))
       : role("primary") +
         datum(l("by"), l(t.answerBy === "agent" ? "delegate" : "myself")) +
         (t.answerBy === "agent" ? role("delegate") : "")) +
-    (t.reviewer?.enabled
+    (!t.team && t.reviewer?.enabled
       ? head("codeReview") + datum(l("selected"), modelText(t.reviewer.model)) +
         datum(l("applied"), t.appliedModels?.reviewer ? modelText(t.appliedModels.reviewer) : l("appliedUnknown")) +
         datum(l("reviewRounds"), t.reviewer.rounds) + hint(l("reviewRoleHelp")) : "") +

@@ -22,7 +22,7 @@ SESSION_INDEX = """CREATE TABLE IF NOT EXISTS session_owners(
 
 def schema_level(db):
     level = db.execute("PRAGMA user_version").fetchone()[0]
-    if level not in (0, 2, 3, 4, 5, 6, 7):
+    if level not in (0, 2, 3, 4, 5, 6, 7, 8):
         raise Block("Нужна служба, совместимая с версией профиля")
     return level
 
@@ -547,7 +547,7 @@ class Store:
                 3 if t.get("reviewer", {}).get("enabled") else 0
             )
             connection = t.get("connection", {})
-            require_version(self.db, max(required, profile_version(connection.get("id"))))
+            require_version(self.db, 8 if t.get("team") else max(required, profile_version(connection.get("id"))))
             staged = t.pop("_archive", [])
             for rev, node, body in staged:
                 self.db.execute(

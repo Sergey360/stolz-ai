@@ -1,6 +1,6 @@
 """Schedule a separate review between author turns without holding a second slot."""
 
-from . import conversation, models, pipeline, planning, resources, review_inputs, turns
+from . import conversation, models, pipeline, planning, resources, review_inputs, role_calls, turns
 from .operations import check_snapshot, snapshot
 from .paths import Block, clean, digest
 from .profile import policy, validate
@@ -22,7 +22,7 @@ def remaining(t, limits):
 
 
 def assignment(t):
-    return dict(
+    return role_calls.assigned(t, "reviewer") or dict(
         connection=t["connection"]["id"],
         model=models.chosen(t, "reviewer"),
         author=digest(t.get("session") or ""),
@@ -141,8 +141,7 @@ def execute(app, t, limits, check):
     step = t["reviewStep"]
     expected = step["id"]
     evaluation = Evaluation(review_inputs.build(t, step["proof"], step["paths"]))
-    provider = app.providers.resolve(t)
-
+    independent = role_calls.assigned(t, "reviewer")
     def guard(phase):
         check()
         conversation.yield_to_queue(app, t)
@@ -182,9 +181,17 @@ def execute(app, t, limits, check):
         else:
             t["turn"]["step"] = t["steps"]
     try:
-        raw, model = provider.evaluate(
-            step["assignment"], evaluation.prompt, check, limits["turnSeconds"], claim
-        )
+        if independent:
+            def before():
+                guard("ready")
+                pipeline.move(step, "sending")
+
+            raw, model = role_calls.attempt(app, t, "reviewer", evaluation.prompt, check,
+                                            limits["turnSeconds"], before=before)
+        else:
+            raw, model = app.providers.resolve(t).evaluate(
+                step["assignment"], evaluation.prompt, check, limits["turnSeconds"], claim
+            )
     except Login:
         if step["state"] == "sending":
             raise Block(UNKNOWN) from None
@@ -240,6 +247,10 @@ def public(t):
         return None
     proof = step.get("proof") or (t.get("proofs") or [{}])[-1]
     result = pipeline.receipt(step)
+    if t.get("team"):
+        from .teams import presentation
+
+        result["recipient"] = presentation(step["assignment"])
     result.update(
         paths=sorted(step["paths"]),
         attempts=step["attempts"],

@@ -342,6 +342,18 @@ class Registry:
             raise Block("Исполнитель недоступен. Проверьте подключение.")
         return adapter
 
+    def pending(self, task):
+        from . import role_calls, teams
+
+        role = "reviewer" if (task.get("reviewStep") or {}).get("state") == "ready" else (
+            "planner" if role_calls.needs_plan(task) else "primary"
+        )
+        a = teams.member(task, role)
+        if a and a["connection"] == "api":
+            return None
+        dest = teams.adapter_data(a) if a else task
+        return self.resolve(dest).auth if self.waiting(dest) else None
+
     def waiting(self, task):
         return connection(task) != LOCAL and self.resolve(task).auth.pending
 

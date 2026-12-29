@@ -14,6 +14,7 @@ from . import (
     questions,
     research,
     review_inputs,
+    role_calls,
     scope,
     stages,
     turns,
@@ -159,6 +160,7 @@ def task(app, t, p):
                     t["nativePending"] = None
                     conversation.yield_to_queue(app, t)
                 app.api_steps.material(t, prompt)
+                role_calls.author_send(app, t)
                 turns.phase(t, "sending")
                 packets.preparing(app, t, prompt)
                 # The previous candidate was checked before this send. From here a

@@ -19,8 +19,10 @@ from . import (
     research,
     resources,
     review,
+    role_calls,
     scope,
     stages,
+    teams,
     turns,
     window,
 )
@@ -94,6 +96,7 @@ class Engine:
                 interrupted = (t.get("turn") or {}).get("phase") == "sending"
                 follow = interrupted and turns.eligible(t)
                 api_steps.next_worker(t)
+                role_calls.interrupt(t)
                 if review.state(t) == "sending":
                     review.hold(t, review.UNKNOWN)
                     self.store.save(t, "blocked", t["reason"])
@@ -265,7 +268,8 @@ class Engine:
     def _submit(self, data, *, exercise=None, acknowledge=None):
         self.authorize()
         with self.store.mutex:
-            effective = preferences.prepare(self.store, data)
+            selected, team = teams.prepare(self, data)
+            effective = preferences.prepare(self.store, selected)
         t = (
             features.prepare(self.store, effective)
             if effective.get("feature") is not None
@@ -274,6 +278,9 @@ class Engine:
         with self.store.mutex:
             try:
                 preferences.apply(t, data, effective)
+                if team:
+                    t["team"] = team
+                    teams.grant(self, t, "primary")
                 if "settingsRevision" in data:
                     preferences.compare(
                         preferences.get(self.store), data["settingsRevision"]
@@ -567,6 +574,10 @@ class Engine:
                 )
             t["generation"] += 1
             if op in ("pause", "cancel"):
+                role_calls.interrupt(t)
+                for item in t.get("roleAttempts", []):
+                    if item["state"] == "unknown" and item["id"] in self.api_steps.calls:
+                        self.api_steps.calls[item["id"]][1].stop()
                 if review.state(t) == "sending":
                     review.hold(t, review.UNKNOWN)
                 packets.interrupt(t, "uncertain")
@@ -770,6 +781,7 @@ class Engine:
         current = self.store.get(t["id"])
         if current["generation"] != t["generation"] or current["state"] != "running":
             raise Stop()
+        teams.active(self.store, t)
 
     def save(self, t, kind, message):
         with self.store.mutex:
@@ -891,6 +903,7 @@ class Engine:
         if t["inflight"]:
             self.save_after_recovery(t)
         check_snapshot(t)
+        teams.active(self.store, t)
         scope.begin(t, lambda: self.guard(t))
         conversation.prepare(self, t)
         continuation = t.get("resumeTurn") or {}
@@ -1023,9 +1036,12 @@ class Engine:
             try:
                 turns.start(t, p, "delegate")
                 self.usage(t, p)
-                answers, why = self.providers.resolve(t).consult(
-                    t, check, lambda: self.usage(t, p)
-                )
+                if teams.member(t, "delegate"):
+                    answers, why = role_calls.consultation(self, t, check, p)
+                else:
+                    answers, why = self.providers.resolve(t).consult(
+                        t, check, lambda: self.usage(t, p)
+                    )
                 check()
                 questions.validate_context(self.home, t)
                 research.validate_receipt(self.home, t, check)
@@ -1051,6 +1067,8 @@ class Engine:
                 )
                 self.save(t, "question", t["reason"])
                 return
+        if role_calls.needs_plan(t):
+            return role_calls.plan(self, t, p, check)
         if t["route"] == "auto":
             return self.providers.resolve(t).direct(t, p)
         if t["route"] == "manual":
@@ -1118,6 +1136,7 @@ class Engine:
                                 conversation.boundary(self, t)
                             turns.check_resume(self, t)
                             self.api_steps.material(t, prompt)
+                            role_calls.author_send(self, t)
                             turns.phase(t, "sending")
                             packets.preparing(self, t, prompt)
                             if correction:
@@ -1190,8 +1209,12 @@ class Engine:
         ):
             self.waiting[k] = "Ожидает свободного исполнителя"
             return None
-        if self.providers.waiting(t):
-            self.waiting[k] = "Ожидает входа в " + self.providers.resolve(t).auth.label
+        if self.api_steps.activity(k)["active"]:
+            self.waiting[k] = "Дождитесь завершения шага API в этой задаче."
+            return None
+        pending = self.providers.pending(t)
+        if pending:
+            self.waiting[k] = "Ожидает входа в " + pending.label
             return None
         locks = resources.acquire(t, self.home, hold=True)
         if not locks:
@@ -1322,7 +1345,7 @@ class Engine:
                     self.store.save(
                         t,
                         "control",
-                        "Требуется штатный вход в " + self.providers.resolve(t).auth.label
+                        "Требуется штатный вход в " + (self.providers.pending(t) or self.providers.resolve(t).auth).label
                         + ". Очередь приостановлена.",
                     )
         except Exception as e:
@@ -1334,6 +1357,7 @@ class Engine:
                         return
                     if t.get("question"):
                         t["question"]["auto"] = False
+                    role_calls.interrupt(t)
                     if review.state(t) in ("sending", "ready"):
                         review.hold(t, safe_error(e))
                     elif (t.get("agentProfile") and (t.get("turn") or {}).get("phase") == "sending"

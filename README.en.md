@@ -4,7 +4,9 @@
 
 Stolz AI keeps a project’s conversations, file changes and checks together. A local service manages the queue. Close the browser tab and come back while your agent works.
 
-**[Download Stolz AI 2.6.0](https://github.com/Sergey360/stolz-ai/releases/tag/v2.6.0)**. With Python 3.12 or 3.13 installed, download `Stolz-AI.pyz` and run `python Stolz-AI.pyz` in your download directory. On macOS or Linux use `python3` if needed. The interface opens in your browser. For local setup with an agent or a Desktop build, choose `Stolz-AI-source.zip`.
+**[Download Stolz AI 2.7.0](https://github.com/Sergey360/stolz-ai/releases/tag/v2.7.0)**. With Python 3.12 or 3.13 installed, download `Stolz-AI.pyz` and run `python Stolz-AI.pyz` in your download directory. On macOS or Linux use `python3` if needed. The interface opens in your browser. For local setup with an agent or a Desktop build, choose `Stolz-AI-source.zip`.
+
+**Build a team for a task.** In your browser, open **Settings → Teams → Create team**. Have Codex CLI edit code, ask Qwen Code CLI to review it, and send feedback back to the original Codex session. You can also use an API model to plan or review. Check recipients and project access before starting. One worker slot is enough.
 
 **Work in the terminal.** With the service running, open a second terminal and run `python Stolz-AI.pyz tui --lang en`. For scripts, use `task` commands with JSON output and `task watch TASK_ID --jsonl` for a JSON Lines event stream.
 

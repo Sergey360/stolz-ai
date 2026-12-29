@@ -195,13 +195,15 @@ class Call:
         if self.interrupted.is_set() or self.sock is None:
             raise Refused("network")
 
-    def request(self, base, protocol, body, authorize):
+    def request(self, base, protocol, body, authorize, *, seconds=None):
         parts = urlsplit(address(base))
         endpoint = parts.path + RESOURCES[protocol]
         raw = json.dumps(body, ensure_ascii=False, allow_nan=False).encode() if body is not None else None
         if raw and len(raw) > 192 * 1024:
             raise Refused("size")
         timeout = CATALOG_TIMEOUT if protocol == "catalog" else TIMEOUT
+        if seconds is not None:
+            timeout = min(seconds, timeout)
         deadline = time.monotonic() + timeout
         timer = threading.Timer(timeout, self.stop)
         timer.daemon = True
