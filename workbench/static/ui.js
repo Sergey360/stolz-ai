@@ -1414,7 +1414,11 @@ async function start() {
   document.body.classList.toggle("compact", storage("compact") === "1");
   adapt();
   const last = state.navigation.last;
-  if (target) await restoreDestination(target);
+  if (sessionStorage.getItem("stolz:studio") === "open") {
+    sessionStorage.removeItem("stolz:studio");
+    await fresh(null, false);
+    await actions.studio($("#studio"));
+  } else if (target) await restoreDestination(target);
   else if (last) await openTask(last, false);
   else await fresh(selectProject(state.navigation.added) || projects().find((x) => !x.hidden), false);
   state.timer = setTimeout(cycle, 1200);

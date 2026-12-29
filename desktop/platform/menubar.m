@@ -89,8 +89,9 @@ void stolz_start_error(void) {
         [NSApplication sharedApplication];
         NSAlert *alert = [NSAlert new];
         alert.messageText = @"Stolz AI";
-        alert.informativeText = @"Не удалось открыть окно. Проверьте установку Python и папку приложения. Для работы в браузере запустите Start.command из исходников.\n\n"
-                                 @"Couldn’t open the window. Check Python and the application folder. Run Start.command from the source folder to use the browser.";
+        alert.informativeText = @"Проверьте поддержку Metal и доступ к службе Stolz AI. Чтобы открыть веб-интерфейс, выполните в Терминале команду ниже.\n\n"
+                                 @"Check Metal support and access to the Stolz AI service. For the browser, run this command in Terminal.\n\n"
+                                 @"\"/Applications/Stolz AI.app/Contents/MacOS/StolzAI\" --web";
         [alert runModal];
     }
 }

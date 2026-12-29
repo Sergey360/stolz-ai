@@ -1,4 +1,4 @@
-"""Build the native client from local sources. The build never provisions dependencies."""
+"""Build a local client offline, or explicitly package a pinned portable runtime."""
 
 import argparse
 import json
@@ -25,6 +25,7 @@ MIN_RUST = "1.100.0"
 TRIPLES = {
     ("win32", "amd64"): "x86_64-pc-windows-msvc",
     ("win32", "x86_64"): "x86_64-pc-windows-msvc",
+    ("linux", "x86_64"): "x86_64-unknown-linux-gnu",
     ("darwin", "arm64"): "aarch64-apple-darwin",
     ("darwin", "x86_64"): "x86_64-apple-darwin",
 }
@@ -45,11 +46,15 @@ class NotReady(Exception):
 def target(os_id, architecture):
     value = TRIPLES.get((os_id, architecture.lower()))
     if not value or sys.maxsize < 2**32:
-        raise NotReady("Use Windows 11 x64 or macOS with native 64-bit Python.")
+        raise NotReady("Use Windows 11 x64, Linux x64 or macOS with native 64-bit Python.")
     return value
 
 
 def sdk(os_id):
+    if os_id == "linux":
+        if not shutil.which("cc") or not shutil.which("pkg-config"):
+            raise NotReady("A C compiler and pkg-config are required.")
+        return "Linux, xkbcommon, X11 and Wayland"
     if os_id == "win32":
         home = Path(os.environ["ProgramFiles(x86)"])
         tool = home / "Microsoft Visual Studio/Installer/vswhere.exe"
@@ -309,7 +314,7 @@ def native_sources(root):
     return paths["desktop/Cargo.toml"]
 
 
-def package(folder, triple, binary, packages, inputs, *, rust_version=None):
+def package(folder, triple, binary, packages, inputs, *, rust_version=None, portable=False):
     if triple.endswith("-darwin"):
         target_dir = folder / "Stolz AI.app/Contents"
         resources = target_dir / "Resources"
@@ -327,17 +332,21 @@ def package(folder, triple, binary, packages, inputs, *, rust_version=None):
                     "CFBundleVersion": VERSION,
                     "CFBundleIconFile": "stolz.icns",
                     "NSHighResolutionCapable": True,
+                    "LSMinimumSystemVersion": "12.0",
                 }
             )
         )
         shutil.copyfile(
             safe_path(ROOT, "workbench/static/stolz.icns"), resources / "stolz.icns"
         )
-    else:
+    elif triple.endswith("-msvc"):
         program = folder / "StolzAI.exe"
         shutil.copyfile(
             safe_path(ROOT, "workbench/static/stolz.ico"), folder / "stolz.ico"
         )
+        resources = folder
+    else:
+        program = folder / "StolzAI"
         resources = folder
     shutil.copy2(binary, program)
     runtime = resources / "Stolz.pyz"
@@ -345,9 +354,17 @@ def package(folder, triple, binary, packages, inputs, *, rust_version=None):
         z.writestr("__main__.py", ENTRY)
         for name, file in inputs:
             z.write(file, name)
-    shutil.copyfile(safe_path(ROOT, "desktop/README.md"), resources / "README.md")
-    # This is intentionally a machine-local binding, not a distributable binary.
-    (resources / "python.txt").write_text(str(Path(sys.executable).absolute()), "utf8")
+    if portable:
+        from desktop.portable import PLATFORMS, RUNTIMES
+
+        platform_id = PLATFORMS[triple]
+        runtime_source = RUNTIMES[platform_id][0]
+        python_version = re.search(r"python-(3\.13\.\d+)", runtime_source)[1]
+        (resources / "Stolz.build").write_text(f"{VERSION} {platform_id}\n", "ascii")
+    else:
+        python_version = platform.python_version()
+        shutil.copyfile(safe_path(ROOT, "desktop/README.md"), resources / "README.md")
+        (resources / "python.txt").write_text(str(Path(sys.executable).absolute()), "utf8")
     (resources / "requirements.json").write_text(
         json.dumps(
             {
@@ -355,12 +372,13 @@ def package(folder, triple, binary, packages, inputs, *, rust_version=None):
                 "version": VERSION,
                 "target": triple,
                 "rust": rust_version,
-                "python": platform.python_version(),
-                "machineLocal": True,
+                "python": python_version,
+                "machineLocal": not portable,
                 "dependencies": packages,
                 "minimumOS": "Windows 11 x64"
                 if triple.endswith("-msvc")
-                else "macOS with Metal",
+                else "macOS with Metal" if triple.endswith("-darwin")
+                else "Linux x64 with X11 or Wayland and Vulkan",
                 "framework": "GPUI 0.3.0",
                 "localController": "Stolz.pyz",
             },
@@ -383,7 +401,17 @@ def run(argv):
         type=Path,
         help="Local cargo vendor directory",
     )
+    parser.add_argument(
+        "--portable", action="store_true",
+        help="Include the pinned Python runtime and package for this platform. May download build inputs.",
+    )
+    parser.add_argument(
+        "--stage-only", action="store_true",
+        help="Stage untested packages for acceptance on separate machines.",
+    )
     args = parser.parse_args(argv)
+    if args.stage_only and not args.portable:
+        parser.error("--stage-only requires --portable")
     triple = target(sys.platform, platform.machine())
     print(
         f"Stolz AI {VERSION} | {triple} | Python {platform.python_version()}",
@@ -406,6 +434,10 @@ def run(argv):
         cargo, env, rust_version = cargo_environment(home, triple)
         cache = safe_directory(output, "build")
         env["CARGO_TARGET_DIR"] = str(cache)
+        if args.portable:
+            from desktop import portable
+
+            portable.remap(env, ROOT, args.vendor)
         packages = dependencies(cargo, env, triple, home, args.vendor, manifest)
         print(
             f"Rust {rust_version} and offline dependencies: ready. Compilation and graphics: untested.",
@@ -431,7 +463,7 @@ def run(argv):
                     "-fblocks",
                     "-arch",
                     "arm64" if triple.startswith("aarch64") else "x86_64",
-                    "-mmacosx-version-min=11.0",
+                    "-mmacosx-version-min=12.0",
                     "-c",
                     str(safe_path(ROOT, "desktop/platform/menubar.m")),
                     "-o",
@@ -455,6 +487,7 @@ def run(argv):
                 triple,
                 "--manifest-path",
                 str(manifest),
+                *(["--features", "portable"] if args.portable else []),
                 *extra,
             ],
             env=env,
@@ -467,8 +500,15 @@ def run(argv):
         artifact = cache / triple / "release" / name
         candidate = safe_directory(stage, "application")
         program, runtime = package(
-            candidate, triple, artifact, packages, inputs, rust_version=rust_version
+            candidate, triple, artifact, packages, inputs,
+            rust_version=rust_version, portable=args.portable,
         )
+        if args.portable:
+            portable.distribute(
+                candidate, triple, program, runtime, env, packages, args.vendor,
+                dict(inputs), stage, output, stage_only=args.stage_only,
+            )
+            return
         subprocess.run(
             [sys.executable, "-I", "-B", str(runtime), "self-test"],
             cwd=candidate,
@@ -488,17 +528,21 @@ def run(argv):
         )
         print(
             "Application:",
-            result / ("StolzAI.exe" if os.name == "nt" else "Stolz AI.app"),
+            result / ("Stolz AI.app" if triple.endswith("-darwin") else name),
         )
 
 
 def main(argv):
     try:
         run(argv)
-    except (NotReady, OSError, subprocess.SubprocessError, KeyError, ValueError) as exc:
+    except (NotReady, OSError, subprocess.SubprocessError, RuntimeError, KeyError, ValueError) as exc:
         print(f"Desktop not ready. {exc}", file=sys.stderr)
         print(
             "Use Start.cmd or sh Start.command for the web workspace if the service is available.",
             file=sys.stderr,
         )
         raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

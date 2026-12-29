@@ -14,7 +14,7 @@ from .profile import policy, validate
 VERSION = 1
 LIFETIME = 15
 SESSION_IDLE = 7 * 86400
-EXCHANGE = {"view-issue", "view-status", "view-cancel", "view-confirm"}
+EXCHANGE = {"view-issue", "view-status", "view-cancel", "view-confirm", "view-studio"}
 SHAPE = {
     "picker": (),
     "project": ("project",),
@@ -180,6 +180,7 @@ class Windows:
     def __init__(self):
         self.lock = Lock()
         self.serial = 0
+        self.studio = {}
         self.attempts = {}
         self.sessions = {}
 
@@ -189,6 +190,9 @@ class Windows:
             return dict(base(store), number=self.serial)
 
     def expire(self, now):
+        for ticket, deadline in list(self.studio.items()):
+            if deadline <= now:
+                del self.studio[ticket]
         for attempt, record in list(self.attempts.items()):
             if record["until"] <= now:
                 del self.attempts[attempt]
@@ -207,7 +211,28 @@ class Windows:
             self.sessions[token] = now + SESSION_IDLE
             return True
 
+    def issue_studio(self):
+        # This table belongs to exactly one running service. No task, path,
+        # project credential or owner token travels to the browser.
+        with self.lock:
+            now = time.monotonic()
+            self.expire(now)
+            if len(self.studio) >= 16 or len(self.sessions) >= 256:
+                raise Block(UNAVAILABLE)
+            ticket = secrets.token_urlsafe(32)
+            self.studio[ticket] = now + LIFETIME
+            return ticket
+
     def exchange(self, store, method, data, token):
+        if method == "view-studio":
+            with self.lock:
+                now = time.monotonic()
+                self.expire(now)
+                if data or not self.studio.pop(token, None) or len(self.sessions) >= 256:
+                    raise Block(UNAVAILABLE)
+                child = secrets.token_urlsafe(32)
+                self.sessions[child] = now + SESSION_IDLE
+                return {"child": child}
         attempt = data.get("attempt")
         if not _hex(attempt) or not token:
             raise Block(UNAVAILABLE)

@@ -194,10 +194,17 @@ thread_local! { static LOCAL: RefCell<Option<Route>>=const{RefCell::new(None)}; 
 
 pub fn start_error() {
     // Bootstrap may fail before the profile language is available.
-    let message = wide(concat!(
-        "Не удалось открыть окно. Проверьте установку Python и папку приложения. Для работы в браузере запустите Start.cmd из исходников.\n\n",
-        "Couldn’t open the window. Check Python and the application folder. Run Start.cmd from the source folder to use the browser."
-    ));
+    let message = if cfg!(feature = "portable") {
+        wide(concat!(
+            "Не удалось открыть окно. Распакуйте весь архив в новую папку. Для работы в браузере запустите Start-Web.cmd.\n\n",
+            "Couldn’t open the window. Extract the complete archive to a new folder. Run Start-Web.cmd to use the browser."
+        ))
+    } else {
+        wide(concat!(
+            "Не удалось открыть окно. Проверьте установку Python и папку приложения. Для работы в браузере запустите Start.cmd из исходников.\n\n",
+            "Couldn’t open the window. Check Python and the application folder. Run Start.cmd from the source folder to use the browser."
+        ))
+    };
     let title = wide("Stolz AI");
     unsafe {
         MessageBoxW(

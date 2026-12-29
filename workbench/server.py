@@ -47,6 +47,7 @@ PUBLIC = {
             "studio-materials",
             "views",
             "open-view",
+            "open-studio",
             "widgets",
             "tasks",
             "plans",
@@ -319,6 +320,10 @@ def dispatch(server, method, data):
         from .terminal_service import handle
 
         return handle(server, data)
+    if method == "desktop-studio":
+        if data:
+            raise Block(views.UNAVAILABLE)
+        return {"ticket": server.windows.issue_studio(), "port": server.server_port}
     if method == "view-register":
         return server.windows.assign(app.store)
     if method == "view-resolve":
@@ -499,6 +504,13 @@ class Handler(BaseHTTPRequestHandler):
             from .desktop_link import handshake
 
             return handshake(self)
+        if self.path == "/_stolz/studio":
+            return self.send(
+                200,
+                b'<!doctype html><meta charset="utf-8"><title>Stolz AI</title>'
+                b'<body>Stolz AI<script type="module" src="/open-studio.js"></script></body>',
+                "text/html",
+            )
         if self.path == "/_stolz/launcher":
             # The sole form lives in a scriptless, same-origin frame. The main
             # document retains form-action 'none' even for local destinations.
@@ -592,7 +604,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.begin_window()
         if self.path in (
             "/api/desktop-feed", "/api/desktop-options", "/api/desktop-target",
-            "/api/desktop-content", "/api/terminal",
+            "/api/desktop-content", "/api/terminal", "/api/desktop-studio",
         ) and (
             not hasattr(self, "window_until") or "Origin" in self.headers
         ):
@@ -611,11 +623,12 @@ class Handler(BaseHTTPRequestHandler):
             or not self.path.startswith("/api/")
             or self.headers.get_all("Authorization") != [auth]
             or not token
-            or method == "terminal" and not hmac.compare_digest(token, self.server.token)
+            or method in ("terminal", "desktop-studio") and not hmac.compare_digest(token, self.server.token)
             or method in views.EXCHANGE and self.headers.get("Origin") != self.server.origin
             or not (
                 hmac.compare_digest(token, self.server.token)
-                or method == "view-confirm"  # Requires the pending key for this exact attempt below.
+                # Each of these exchanges validates a dedicated single-use key below.
+                or method in ("view-confirm", "view-studio")
                 or self.server.windows.authorized(token)
             )
         ):

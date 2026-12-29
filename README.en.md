@@ -4,7 +4,9 @@
 
 Stolz AI keeps a project’s conversations, file changes and checks together. A local service manages the queue. Close the browser tab and come back while your agent works.
 
-**[Download Stolz AI 2.9.0](https://github.com/Sergey360/stolz-ai/releases/tag/v2.9.0)**. With Python 3.12 or 3.13 installed, download `Stolz-AI.pyz` and run `python Stolz-AI.pyz` in your download directory. On macOS or Linux use `python3` if needed. The interface opens in your browser. For local setup with an agent or a Desktop build, choose `Stolz-AI-source.zip`.
+**[Download Stolz AI 2.10.0](https://github.com/Sergey360/stolz-ai/releases/tag/v2.10.0)**. Choose the Windows x64 ZIP, the macOS DMG for Apple Silicon (arm64) or Intel (x64), or the Linux x64 AppImage or tar.gz. Desktop includes Python, the local service, browser interface and `stolz` command. Windows and macOS may restrict launch. There is no verified publisher signature or Apple notarization.
+
+For a browser-only setup with Python 3.12 or 3.13 installed, download `Stolz-AI.pyz` and run `python Stolz-AI.pyz`. On macOS or Linux use `python3` if needed. For setup with an agent or a local build, choose `Stolz-AI-source.zip`.
 
 **Build a pipeline.** Select part of a reply and click **Run with…** to send it to another model. Add a return to the same author or continue manually. Open **Pipelines** in the browser to save a sequence, change connections or review a result. Steps run one at a time. Saving a pipeline, an assignment profile, run state or attachment capabilities upgrades the local database to format 10.
 
@@ -46,7 +48,7 @@ To switch languages, open **Настройки** (Settings), choose English in t
 
 | Product | When to use it |
 | --- | --- |
-| Stolz AI | Run tasks in a browser or build the optional Rust desktop client from [these sources](desktop/README.md). Both use the same local service. A browser needs no Rust toolchain |
+| Stolz AI | Use the ready-to-run app or [build Desktop from source](desktop/README.md). Open **Pipelines in browser** from the sidebar to use the same profile without losing your desktop draft. Linux has no tray, global shortcut or system notifications |
 | [Stolz AI Skills](https://github.com/Sergey360/stolz-ai-skills) | Install separate agent instructions for context management and checks if you want them |
 | [Terminal](docs/terminal.md) | Run `stolz tui --lang en` for the interactive client or `stolz task --help --lang en` for command examples. The guide is in Russian. |
 | Stolz AI Bridge | Run a standalone text API for GigaCode CLI with `giga2api` from its own distribution. The main application also has a separately started [text API](docs/local-api.md) via `stolz api` |

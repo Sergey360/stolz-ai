@@ -2,8 +2,8 @@
 use async_channel::{Receiver, Sender};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::time::Duration;
 
 #[derive(Default, Clone)]
@@ -103,21 +103,8 @@ impl Drop for Link {
 
 impl Link {
     fn open(options: &Options) -> Option<Self> {
-        let exe = std::env::current_exe().ok()?;
-        let root = exe.parent()?;
-        let resources = if cfg!(target_os = "macos") {
-            root.parent()?.join("Resources")
-        } else {
-            root.to_owned()
-        };
-        let python = std::fs::read_to_string(resources.join("python.txt")).ok()?;
-        if !Path::new(&python).is_absolute() || !Path::new(&python).is_file() {
-            return None;
-        }
-        let mut cmd = Command::new(python);
-        cmd.args(["-I", "-B", "-X", "utf8"])
-            .arg(resources.join("Stolz.pyz"))
-            .arg("--window-io")
+        let (mut cmd, resources) = crate::bundle::command()?;
+        cmd.arg("--window-io")
             .current_dir(&resources)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

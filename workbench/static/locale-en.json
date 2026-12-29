@@ -1200,6 +1200,8 @@
   "rebindCount": "Stages moved to history",
   "proposalNotice": "Review the old and new conditions before continuing.",
   "alreadyRead": "Read",
+  "desktopPipelines": "Pipelines in browser",
+  "error_browser": "Could not open pipelines. Check your default browser and try again.",
   "desktopOther": "Open the project in the web workspace for this action.",
   "desktopOffline": "Connection lost. Check your profile and application version.",
   "desktopReconnect": "Reconnect",

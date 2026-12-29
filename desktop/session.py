@@ -9,6 +9,7 @@ import secrets
 import subprocess
 import sys
 import time
+import webbrowser
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
@@ -35,7 +36,7 @@ windowAnswerChanged windowProtect error_windowTarget windowFailed windowKeep win
 trayOpen trayInbox trayQuestions trayAction trayResult trayQuestion trayBatch
 trayQuit trayShortcut trayConflict trayEnable trayNotify trayOffline
 trayNoIcon trayGap trayBackground trayClose trayOptions trayConfirmExit trayOs
-trayNoAccess trayConfirm
+trayNoAccess trayConfirm desktopPipelines error_browser
 removeTask removeStage removeTaskTitle removeStageTitle removeTaskHelp
 removeFiles removeStageHelp removeKeep removeErase removeStageHistory
 removeEraseHelp removeObligations removeLast removeBusy removePending
@@ -808,6 +809,21 @@ class Session:
                 if exc.code != "windowTarget" or not self.window:
                     raise
                 return self.unavailable()
+        if op == "studio":
+            grant = self.call("desktop-studio")
+            port, ticket = grant.get("port"), grant.get("ticket")
+            if (
+                type(port) is not int or not 1 <= port <= 65535
+                or not isinstance(ticket, str)
+                or not re.fullmatch(r"[a-zA-Z0-9_-]{43}", ticket)
+            ):
+                raise Refused("browser")
+            try:
+                if webbrowser.open_new_tab(f"http://127.0.0.1:{port}/_stolz/studio#{ticket}"):
+                    return {"opened": True}
+            except (webbrowser.Error, OSError, ValueError):
+                pass
+            raise Refused("browser")
         if op == "window-go":
             return self.remember_selection(self.open_view(data["target"]))
         if op == "project-items":

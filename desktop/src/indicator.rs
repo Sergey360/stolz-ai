@@ -17,6 +17,11 @@ mod platform;
 #[path = "tray_macos.rs"]
 mod platform;
 
+#[cfg(target_os = "linux")]
+#[path = "tray_linux.rs"]
+mod platform;
+
+#[cfg(not(target_os = "linux"))]
 pub use platform::COMBO;
 
 #[derive(Clone, Debug)]
@@ -64,6 +69,7 @@ impl Status {
     pub fn label(&self, key: &str) -> String {
         self.words[key].as_str().unwrap_or("Stolz AI").to_owned()
     }
+    #[cfg(not(target_os = "linux"))]
     pub fn menu(&self, hotkey: bool) -> Vec<(String, Action, bool)> {
         let shortcut = if self.keys && !hotkey {
             "trayConflict"
@@ -712,6 +718,28 @@ async fn manage(
     if !shell.reveal(cx, None).await {
         return false;
     }
+    #[cfg(all(feature = "portable", not(feature = "lab")))]
+    if shell.opts.smoke {
+        // Exercise the real activation path, panel, shared window worker and close event.
+        let Some(view) = shell.view else { return false };
+        if !shell.online || !verify_portable_window(view, cx).await {
+            return false;
+        }
+        if view.update(cx, |_, w, _| w.remove_window()).is_err() {
+            return false;
+        }
+        while let Ok(event) = rx.recv().await {
+            let closed = matches!(event, Action::Closed(id) if id == view.window_id());
+            let running = shell.dispatch(event, cx).await;
+            if closed {
+                return shell.windows.is_empty() && running == shell.panel.supported.tray;
+            }
+            if !running {
+                return false;
+            }
+        }
+        return false;
+    }
     let windows = tx.clone();
     cx.spawn(async move |cx| {
         loop {
@@ -754,6 +782,46 @@ async fn manage(
         return shell.runs == u32::MAX;
     }
     true
+}
+
+#[cfg(all(feature = "portable", not(feature = "lab")))]
+async fn verify_portable_window(handle: WindowHandle<Desktop>, cx: &mut AsyncApp) -> bool {
+    let start = std::time::Instant::now();
+    let raw = AnyWindowHandle::from(handle);
+    let _ = raw.update(cx, |_, w, _| w.resize(size(px(1180.), px(800.))));
+    while start.elapsed() < Duration::from_secs(15) {
+        cx.background_executor()
+            .timer(Duration::from_millis(32))
+            .await;
+        let Ok((ready, lost)) = handle.update(cx, |state, w, cx| {
+            let editor = state.editor.read(cx);
+            (
+                state.draft_loaded
+                    && editor.enabled
+                    && editor.focus.is_focused(w)
+                    && editor.value == "Сравни с прошлой неделей"
+                    && state.task["goal"] == "Подготовить отчёт о продажах",
+                state.offline,
+            )
+        }) else {
+            break;
+        };
+        if lost {
+            break;
+        }
+        if ready {
+            let rendered = raw
+                .update(cx, |_, w, cx| {
+                    w.draw(cx).clear(cx);
+                    w.viewport_size().width > px(400.)
+                })
+                .unwrap_or(false);
+            if rendered {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(feature = "lab")]
@@ -914,8 +982,10 @@ impl Shell {
             "suspend" => self.panel.emit(Action::Suspend),
             #[cfg(target_os = "macos")]
             "resume" => self.panel.emit(Action::Resume),
+            #[cfg(not(target_os = "linux"))]
             "hotkey" => platform::test_hotkey(),
             "refresh" => self.panel.emit(Action::ShellReset),
+            #[cfg(not(target_os = "linux"))]
             "toast" => platform::test_notice(),
             "inspect" => {
                 if let Some(view) = self.view {

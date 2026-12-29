@@ -11,6 +11,54 @@ from tests.test_runtime import agent
 from tests.webcase import artifacts, click, session, until
 
 
+def desktop_entry():
+    """PD02. Exchange a single-use native grant for a distinct, same-profile tab."""
+    with session(agent("analysis")) as (prior, app, folder, service):
+        prior.locator("#entry").fill("Локальная заметка")
+        page = prior.context.new_page()
+        grant = service.windows.issue_studio()
+        uri = service.origin + "/_stolz/studio#" + grant
+        page.goto(uri)
+        expect(page.locator("[data-act=stFileSample]")).to_be_visible()
+        assert page.url == service.origin + "/"
+        assert page.evaluate('sessionStorage.getItem("aw-token")') not in (grant, service.token, None)
+        assert not app.store.cards([])
+        rejected = prior.context.new_page()
+        rejected.goto(uri)
+        expect(rejected.locator("body")).to_contain_text("Reopen pipelines")
+        assert not rejected.evaluate('sessionStorage.getItem("aw-token")')
+        rejected.close()
+        key(page, "[data-act=stFileSample]")
+        key(page, ".stCard")
+        page.locator("#stValue-0").fill("Весна")
+        page.locator("#stValue-1").set_input_files(
+            dict(name="view.png", mimeType="image/png", buffer=swatch(bytes([10, 90, 75]), 60, 48))
+        )
+        expect(page.locator(".stUploadInfo img")).to_be_visible()
+        for name in ("stPreview", "stCheck", "stStart", "stUsePicked"):
+            key(page, f"[data-act={name}]")
+        expect(page.locator(".stMaterialList img")).to_have_attribute("data-ready", "true")
+        key(page, "[data-act=stUsePicked]")
+        expect(page.locator("[data-act=stApprove]")).to_be_visible()
+        with page.expect_download() as downloaded:
+            key(page, ".stResult [data-act=stDownload]")
+        assert downloaded.value.suggested_filename == "materials.zip"
+        click(page,"stApprove")
+        expect(page.locator("#modal [data-state=done]")).to_be_visible()
+        expect(prior.locator("#entry")).to_have_value("Локальная заметка")
+        page.close()
+        prior.locator("#prefs").click()
+        prior.locator("#language").select_option("en")
+        click(prior, "saveSettings")
+        expect(prior.locator("#studio")).to_contain_text("Pipelines")
+        other = prior.context.new_page()
+        other.goto(service.origin + "/_stolz/studio#" + service.windows.issue_studio())
+        expect(other.locator("#modal")).to_contain_text("Pipelines")
+        expect(other.locator("[data-act=stFileSample]")).to_be_visible()
+        other.close()
+        print("Desktop handoff OK: grant, replay, same workspace, RU/EN, ZIP, retained input")
+
+
 def run():
     with endpoint() as service, session(agent("analysis")) as (page, app, folder, _):
         loc = page.locator
@@ -210,5 +258,6 @@ def exchange():
 
 
 if __name__ == "__main__":
+    desktop_entry()
     exchange()
     run()

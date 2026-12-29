@@ -1092,6 +1092,7 @@ impl Desktop {
             op,
             "select"
                 | "window-go"
+                | "studio"
                 | "project-items"
                 | "remove-preview"
                 | "records-plan"
@@ -1283,6 +1284,7 @@ impl Desktop {
                 self.system_menu = false;
             }
             "dismiss" => self.error.clear(),
+            "studio" => self.request(json!({"op":"studio"}), w, cx),
             "settings" => {
                 self.scale_menu = false;
                 let mut data = action.clone();

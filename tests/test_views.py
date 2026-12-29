@@ -360,6 +360,34 @@ class Exchange(WindowsCase):
     def redeem(self, body, **headers):
         return self.post("/_stolz/open", body, form=True, **headers)
 
+    def test_studio_grant_is_bound_to_desktop_instance_and_consumed_once(self):
+        from unittest.mock import patch
+
+        self.call("desktop-studio", {}, status=403)
+        self.assertEqual(self.post("/api/desktop-studio", {}, token=self.srv.token, origin=False)[0], 403)
+        ticket = self.srv.windows.issue_studio()
+        self.call("ping", {}, token=ticket, status=403)
+        self.call("view-studio", {}, token=self.srv.token, status=400)
+        with self.assertRaises(Block):
+            views.Windows().exchange(self.store, "view-studio", {}, ticket)
+        for origin in (False, "null", "http://example.invalid"):
+            self.assertEqual(self.post("/api/view-studio", {}, token=ticket, origin=origin)[0], 403)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(
+                lambda _: self.post("/api/view-studio", {}, token=ticket), range(2)
+            ))
+        self.assertEqual(sorted(code for code, _ in outcomes), [200, 400])
+        import json
+        child = json.loads(next(body for code, body in outcomes if code == 200))["child"]
+        self.assertNotIn(child, (ticket, self.srv.token))
+        self.assertIn("version", self.call("ping", {}, token=child))
+        self.call("view-studio", {}, token=ticket, status=400)
+        self.call("desktop-studio", {}, token=child, status=403)
+        expired = self.srv.windows.issue_studio()
+        with patch.object(views, "time") as clock:
+            clock.monotonic.return_value = float("inf")
+            self.call("view-studio", {}, token=expired, status=400)
+
     def test_scoped_form_and_new_client(self):
         import re
 

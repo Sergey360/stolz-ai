@@ -544,6 +544,16 @@ impl Desktop {
         } else {
             brand
         });
+        if !self.offline {
+            let label = self.word("desktopPipelines");
+            panel = panel.child(
+                button("studio", format!("{label}  ↗"), json!({"op":"studio"}), s, cx)
+                    .aria_label(label)
+                    .bg(rgb(TILE))
+                    .text_color(rgb(MINT))
+                    .justify_start(),
+            );
+        }
         let count = number(&self.counts["pending"]).max(number(&self.counts["unread"]));
         let inbox = self.inbox.is_some();
         let alerts = if inbox {
@@ -746,6 +756,8 @@ impl Desktop {
                     .p(px(14. * s))
                     .font_family(if cfg!(target_os = "macos") {
                         "Menlo"
+                    } else if cfg!(target_os = "linux") {
+                        "DejaVu Sans Mono"
                     } else {
                         "Consolas"
                     })
@@ -1212,6 +1224,8 @@ impl Render for Desktop {
             .aria_label("Stolz AI")
             .font_family(if cfg!(target_os = "macos") {
                 ".AppleSystemUIFont"
+            } else if cfg!(target_os = "linux") {
+                "DejaVu Sans"
             } else {
                 "Segoe UI"
             })
@@ -1348,6 +1362,7 @@ impl Render for Desktop {
                         );
                     }
                 }
+                #[cfg(not(target_os = "linux"))]
                 for (key, label, on) in [
                     ("tray", self.word("trayEnable"), state.tray),
                     ("notifications", self.word("trayNotify"), state.notify),
@@ -1375,6 +1390,12 @@ impl Render for Desktop {
                         .bg(rgb(TILE)),
                     );
                 }
+                #[cfg(target_os = "linux")]
+                if !panel.multiple {
+                    options = options.child(div().text_size(px(13. * s)).text_color(rgb(SUB))
+                        .child(state.label("trayNoIcon")));
+                }
+                #[cfg(not(target_os = "linux"))]
                 for (show, word) in [
                     (state.tray && !panel.supported.tray, "trayNoIcon"),
                     (state.keys && !panel.supported.shortcut, "trayConflict"),

@@ -2,6 +2,7 @@
     all(windows, not(test), not(feature = "lab")),
     windows_subsystem = "windows"
 )]
+mod bundle;
 mod editor;
 mod indicator;
 mod ipc;
@@ -18,6 +19,9 @@ use std::{
 use workspace::Desktop;
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--web") {
+        bundle::launch(2);
+    }
     let Some(options) = Options::from_args() else {
         std::process::exit(64)
     };
@@ -28,7 +32,7 @@ fn main() {
         "shell" | "cycles" | "background" | "quiet" | "windows"
     );
     #[cfg(not(feature = "lab"))]
-    let system = false;
+    let system = cfg!(feature = "portable");
     if !checking || system {
         if !indicator::run(options) {
             std::process::exit(1)

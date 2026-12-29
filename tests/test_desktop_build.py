@@ -48,8 +48,9 @@ class NativeBuild(unittest.TestCase):
         self.assertEqual(build.target("win32", "AMD64"), "x86_64-pc-windows-msvc")
         with self.assertRaises(build.NotReady):
             build.target("win32", "arm64")
+        self.assertEqual(build.target("linux", "x86_64"), "x86_64-unknown-linux-gnu")
         with self.assertRaises(build.NotReady):
-            build.target("linux", "x86_64")
+            build.target("linux", "aarch64")
 
     def test_refuses_unreviewed_build_hooks(self):
         for name in NATIVE_SOURCES:
@@ -185,6 +186,28 @@ class NativeBuild(unittest.TestCase):
             labels = session.strings(lang)
             self.assertEqual(set(labels), required)
             self.assertTrue(all(isinstance(x, str) and x for x in labels.values()))
+
+    def test_studio_entry_keeps_the_draft_and_never_returns_a_credential(self):
+        from workbench.desktop_link import Refused
+
+        with trial.laboratory(self.root) as (home, key, service):
+            native = session.Session(Local(home))
+            native.act({"op": "sync"})
+            address = native.task["address"]
+            with patch.object(session.webbrowser, "open_new_tab", return_value=True) as launch:
+                self.assertEqual(native.act({"op": "studio"}), {"opened": True})
+            url = launch.call_args.args[0]
+            self.assertRegex(url, rf"^http://127\.0\.0\.1:{service.server_port}/_stolz/studio#[a-zA-Z0-9_-]{{43}}$")
+            self.assertNotIn(service.token, url)
+            self.assertNotIn(key, url)
+            self.assertEqual(native.id, key)
+            self.assertEqual(native.read_draft(address)["body"], trial.DRAFT)
+            with patch.object(session.webbrowser, "open_new_tab", return_value=False) as launch:
+                with self.assertRaises(Refused) as refused:
+                    native.act({"op": "studio"})
+                self.assertEqual(refused.exception.code, "browser")
+                launch.assert_called_once()
+            self.assertEqual(native.id, key)
 
     def test_shared_runtime_opens_once_and_survives_helper_exit(self):
         dummy = self.root / "placeholder"

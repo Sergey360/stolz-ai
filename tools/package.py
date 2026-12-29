@@ -39,7 +39,12 @@ CACHE = OUT / "cache"
 
 
 def runtime(platform):
-    url, expected = RUNTIMES[platform]
+    return pinned(platform, RUNTIMES[platform])
+
+
+def pinned(platform, source):
+    """Fetch one approved build input into the shared content-addressed cache."""
+    url, expected = source
     cache = CACHE
     cache.mkdir(exist_ok=True, parents=True)
     file = cache / expected

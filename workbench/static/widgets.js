@@ -15,6 +15,7 @@ export const lines = (id) =>
 export const option = (v, t = v) => `<option value="${esc(v)}">${esc(t)}</option>`;
 if (location.hash) {
   sessionStorage.removeItem("stolz:view");
+  sessionStorage.removeItem("stolz:studio");
   sessionStorage.removeItem("stolz:window");
 }
 const token = location.hash.slice(1) || sessionStorage.getItem("aw-token");
