@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
 
-from . import VERSION, conversation, planning, teams, views, window, workspace
+from . import VERSION, conversation, planning, service_shutdown, teams, views, window, workspace
 from .engine import safe_error
 from .features import project_info
 from .giga import check_cli_dialog, check_dialog, probe, wire
@@ -35,12 +35,20 @@ PUBLIC = {
         "/" + name + ".js": (name + ".js", "text/javascript")
         for name in (
             "ui",
+            "directories",
+            "routing",
             "locale",
             "markdown",
             "settings",
+            "readiness",
+            "bootstrap",
             "api-models",
             "teams",
+            "initiatives",
+            "initiative_forms",
             "studio",
+            "studio-actions",
+            "studio-sharing",
             "studio-run",
             "studio-map",
             "studio-history",
@@ -155,6 +163,13 @@ def details(app, key, *, paged=False):
             "previousReason",
             "syncIntent",
             "syncHistory",
+            "routing",
+            "routingReceipts",
+            "handoff",
+            "authorEpoch",
+            "routingHistory",
+            "directoryChange",
+            "directories",
         )
     }
     from . import memo, review, turns
@@ -204,6 +219,12 @@ def details(app, key, *, paged=False):
     data["projectKey"] = workspace.preferences.project_key(
         source.get("source", t["root"]), source.get("sourceId", t["root_id"])
     )
+    if t.get("routing"):
+        from . import routing
+
+        data["routing"] = routing.configured(t)
+    if t.get("directories"):
+        data["directories"] = workspace.directories.public(t["directories"])
     data["legacy"] = "connection" not in t
     data["nativeBusy"] = bool((t.get("nativePending") or {}).get("calls"))
     data["sessionHint"] = (t["session"] or "")[:8]
@@ -216,6 +237,8 @@ def details(app, key, *, paged=False):
             check_snapshot(t)
         except Exception as e:
             data["stale"] = safe_error(e)
+    if group := app.initiatives.summary(key):
+        data["initiative"] = group
     return data
 
 
@@ -302,12 +325,25 @@ def api(server, method, data):
     if method == "can-stop":
         app.idle()
         return {"idle": True}
-    with app.admission():
+    reading = method in ("ping", "state", "workspace", "desktop-feed", "desktop-content",
+                         "desktop-target", "tasks", "history", "attention", "view-resolve",
+                         "message-status", "answer-status", "submit-status")
+    with app.admission(reading=reading):
         return dispatch(server, method, data)
 
 
 def dispatch(server, method, data):
     app = server.app
+    if method.startswith("handoff-"):
+        from . import handoff
+
+        return handoff.handle(app, method, data)
+    if method.startswith("initiative-"):
+        return app.initiatives.handle(method, data)
+    if method.startswith("bootstrap-"):
+        return app.bootstrap.handle(method, data)
+    if method.startswith("readiness-"):
+        return app.readiness.handle(method, data)
     if method.startswith("studio-"):
         from . import scenarios
 
@@ -321,9 +357,12 @@ def dispatch(server, method, data):
 
         return handle(server, data)
     if method == "desktop-studio":
+        target = ""
         if data:
-            raise Block(views.UNAVAILABLE)
-        return {"ticket": server.windows.issue_studio(), "port": server.server_port}
+            if set(data) != {"handoff"} or not views._hex(data["handoff"]):
+                raise Block(views.UNAVAILABLE)
+            target = app.store.get(data["handoff"])["id"]
+        return {"ticket": server.windows.issue_studio(target), "port": server.server_port}
     if method == "view-register":
         return server.windows.assign(app.store)
     if method == "view-resolve":
@@ -492,7 +531,7 @@ class Handler(BaseHTTPRequestHandler):
              + self.server.origin + "/_stolz/open")
             if launcher else
             "default-src 'self'; frame-ancestors 'none'; "
-            "object-src 'none'; form-action 'none'; base-uri 'none'; connect-src 'self'; img-src 'self' blob:",
+            "object-src 'none'; form-action 'none'; base-uri 'none'; connect-src 'self'; img-src 'self' blob:; media-src blob:",
         )
         self.end_headers()
         self.wfile.write(body)
@@ -504,7 +543,7 @@ class Handler(BaseHTTPRequestHandler):
             from .desktop_link import handshake
 
             return handshake(self)
-        if self.path == "/_stolz/studio":
+        if self.path in ("/_stolz/studio", "/_stolz/projects"):
             return self.send(
                 200,
                 b'<!doctype html><meta charset="utf-8"><title>Stolz AI</title>'
@@ -604,7 +643,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.begin_window()
         if self.path in (
             "/api/desktop-feed", "/api/desktop-options", "/api/desktop-target",
-            "/api/desktop-content", "/api/terminal", "/api/desktop-studio",
+            "/api/desktop-content", "/api/terminal", "/api/desktop-studio", "/api/desktop-power",
         ) and (
             not hasattr(self, "window_until") or "Origin" in self.headers
         ):
@@ -623,7 +662,8 @@ class Handler(BaseHTTPRequestHandler):
             or not self.path.startswith("/api/")
             or self.headers.get_all("Authorization") != [auth]
             or not token
-            or method in ("terminal", "desktop-studio") and not hmac.compare_digest(token, self.server.token)
+            or method in ("terminal", "desktop-studio", "desktop-power")
+            and not hmac.compare_digest(token, self.server.token)
             or method in views.EXCHANGE and self.headers.get("Origin") != self.server.origin
             or not (
                 hmac.compare_digest(token, self.server.token)
@@ -643,7 +683,11 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise Block("Ожидался JSON-объект")
-            if method in views.EXCHANGE:
+            if method == "desktop-power":
+                # Intentionally absent from api()/dispatch(): neither a view
+                # token, a web request nor a nested terminal call can stop work.
+                value = self.server.decisions.choose(self.server, data)
+            elif method in views.EXCHANGE:
                 with self.server.app.admission():
                     value = self.server.windows.exchange(self.server.app.store, method, data, token)
             else:
@@ -667,6 +711,7 @@ class Server(ThreadingHTTPServer):
         self.origin = "http://" + self.authority
         self.token = secrets.token_urlsafe(32)
         self.windows = views.Windows()
+        self.decisions = service_shutdown.Decisions()
 
     @property
     def url(self):

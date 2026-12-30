@@ -140,6 +140,13 @@ class Peer:
             sid = p["threadId"]
             assert sid == pipe.state["id"]
             answer = self.next(sid, p["input"][0]["text"])
+            if mode in ("quota", "ambiguous", "after-event"):
+                if mode == "after-event":
+                    pipe.event("thread/tokenUsage/updated", threadId=sid, turnId="other")
+                info = dict(code="insufficient_quota") if mode != "ambiguous" else {}
+                pipe.pending.append(dict(id=rid, error=dict(
+                    code=-32000, message="quota_exceeded", data=info)))
+                return
             turn = str(uuid.uuid4())
             pipe.result(rid, turn=dict(id=turn, status="inProgress"))
             pipe.event("turn/started", threadId=sid, turn=dict(id=turn, status="inProgress"))

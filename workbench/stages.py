@@ -29,6 +29,7 @@ DIALOG = (
     "session_turns",
     "workspace",
     "sessionRevision",
+    "handoff",
     "decisions",
     "progress",
     "prior",
@@ -84,7 +85,7 @@ def make_dialog(t, entry):
         if targets
         else "analysis"
     )
-    rules = {k: digest(v) for k, v in instructions(Path(t["root"]), targets).items()}
+    rules = {k: digest(v) for k, v in instructions(Path(t["root"]), targets, t.get("directories"), parent.get("note")).items()}
     if not rules.items() <= parent["rules"].items():
         raise Block("Правила изменились до старта подзадачи")
     return dict(
@@ -298,6 +299,17 @@ def passed(proof):
 
 def verify_owner(t):
     proof = t["proofs"][-1]
+    from .routing import has_panel
+
+    if (has_panel(t) and t["mode"] in ("code", "agent")
+            and (t.get("plan") or {}).get("status") != "integrated" and not proof.get("noReviewChanges")):
+        from . import panel
+
+        step = t.get("reviewStep") or {}
+        if (not step.get("panel") or step["state"] not in ("manual", "accepted")
+                or (proof.get("review") or {}).get("id") != step["id"]
+                or proof["snapshot"] != step["snapshot"] or not panel.complete(step)):
+            raise Block(panel.INCOMPLETE)
     if t.get("scopeChoice") and (t.get("plan") or {}).get("status") != "integrated":
         expected = {c["id"] for c in planning.root_criteria(t)}
         if not expected or expected != {c["id"] for c in proof.get("conditions", [])}:
@@ -336,7 +348,9 @@ def finalize(app, t, proof):
         candidate(app, t, proof)
         return
     reason = ""
-    if t["mode"] == "agent" and (not t["check"] or not passed(proof)):
+    if t["mode"] == "agent" and t.get("directories"):
+        reason = "Проверьте изменения во всех подключённых папках. Автоматическая проверка охватывает только основной проект и указанные файлы."
+    elif t["mode"] == "agent" and (not t["check"] or not passed(proof)):
         reason = (
             "Прямые действия CLI завершены. Проверьте изменения и примите результат."
         )

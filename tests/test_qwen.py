@@ -135,6 +135,10 @@ class QwenPeer(Peer):
         elif method == "session/prompt":
             assert p["sessionId"] == pipe.sid
             answer = self.next(pipe.sid, p["prompt"][0]["text"])
+            if mode == "quota":
+                pipe.pending.append(dict(id=rid, error=dict(
+                    code=-32000, message="denied", data=dict(code="quota_exceeded"))))
+                return
             if mode == "lost":
                 return
             if mode == "request":

@@ -32,6 +32,10 @@ import {
 } from "./widgets.js";
 import { clearView, connectDraft, expand, fit, flush, prepareRemoval, forgetRemoved, protectInput } from "./drafts.js";
 import { agentLabel, contextDialog, drawShortcutOffer, settings, routeText, modelText } from "./settings.js";
+import { folderSummary, useFolders } from "./directories.js";
+import { membersButton, routeRequest } from "./routing.js";
+import { attachProjects, beginProject, wantsProject } from "./bootstrap.js";
+import { startDiscovery } from "./readiness.js";
 import { teamButton, selectedTeam, pickTeam } from "./teams.js";
 import { changePicker } from "./plans.js";
 import {
@@ -113,6 +117,7 @@ function staticLabels() {
   fixed("#fresh", "compose", "new", gap + shortcut("Alt N"));
   fixed("#filter", "question", "attention", gap + '<span class="num" id="num"></span>');
   fixed("#studio", "branch", "stStudio");
+  fixed("#initiatives", "layers", "inName");
   fixed("#prefs", "settings", "settings");
   fixed("#demo", "info", "example", gap + icon("go"));
   $("#inspect span").textContent = l("details");
@@ -415,6 +420,7 @@ function projectDialog(choose = false) {
           esc(g.root) +
           "</span></span></button>" +
           gap +
+          (choose === true ? "" : button("editDirectories", l("dirTitle"), "folder", "dirManage", attr)) +
           (g.hidden ? "" : windowAction(g.name, g.key)) +
           ib("pin", l(g.pinned ? "unpin" : "pin"), "pin", attr + (g.pinned ? ' aria-pressed="true"' : "")) +
           ib("hide", l(g.hidden ? "show" : "hide"), g.hidden ? "restore" : "archive", attr) +
@@ -422,7 +428,8 @@ function projectDialog(choose = false) {
         );
       })
       .join("") || hint(l("intro"))),
-    button("dismiss", l("close")) + button("addProject", l("addProject"), "folderplus", "mainButton"),
+    button("dismiss", l("close")) + button("bpStart", l("bpTitle"), "plus") +
+      button("addProject", l("addProject"), "folderplus", "mainButton"),
     choose === true ? "windowPicker" : "projects",
   );
   const filter = $("#windowFind");
@@ -473,7 +480,9 @@ async function removalDialog(id, node = "") {
     return;
   }
   const subject = datum(l(node ? "removeStageName" : "removeTaskName"), target.title) +
-    datum(l("project"), target.root);
+    datum(l("project"), target.root) +
+    (target.initiative ? datum(l("inImpact"), target.initiative.goal) + hint(l("inTaskLost")) +
+      (target.initiative.consumers.length ? datum(l("inAffected"), target.initiative.consumers.join(" · ")) : "") : "");
   if (target.reason) {
     dialog(l("removeAborted"), subject + warn(l(target.reason)) +
       (target.consumers.length ? datum(l("removeDependents"), target.consumers.join(" · ")) : ""), back, "removal");
@@ -583,14 +592,17 @@ actions.more = async () => {
 function addProject() {
   dialog(
     l("addProject"),
-    hint(l("pathHint")) +
+    button("bpStart", l("bpTitle"), "folderplus", "linkLine") +
+      hint(l("bpLinkHint")) + "<hr>" +
+      hint(l("pathHint")) +
       field(l("path"), input("root")) +
       '<div class="row">' +
       button("browse", l("browse"), "folder", "subButton") +
-      '<span class="tiny" id="browseHint"></span></div>',
+      '<span class="tiny" id="browseHint"></span></div><div id="bpPending"></div>',
     button("dismiss", l("back")) + button("saveProject", l("addProject"), "plus", "mainButton"),
     "project",
   );
+  attachProjects();
   $("#root").focus();
   $("#root").onkeydown = (e) => {
     if (e.key === "Enter" && !e.isComposing) $("[data-act=saveProject]").click();
@@ -823,6 +835,7 @@ function form() {
   const info = state.info;
   $("#formTop").innerHTML =
     button("projects", state.project?.name || l("choose"), "folder", "newTag") +
+    (info && !info.directories?.length ? ib("editDirectories", l("dirTitle"), "folderplus") : "") +
     '<h2 class="newHeading">' +
     esc(l("new")) +
     "</h2>" +
@@ -853,6 +866,7 @@ function form() {
     button("conditions", l("conditions"), "sliders", "condButton") +
     "</div>" +
     '<div class="extraInputs">' +
+    folderSummary(info, auto, m === "code") +
     (m === "code"
       ? field(l("write"), area("write", c.write || "", l("relative"), 2)) +
         (info?.files?.length
@@ -869,10 +883,18 @@ function form() {
     (auto && info
       ? '<div class="autoAccess">' + warn(l("trustHelp")) + box("trust", l("trust"), !!c.trust) + "</div>"
       : "") +
-    '</div><div class="feedback" role="alert" id="createError" hidden></div>';
+    '</div><div class="feedback" role="alert" id="createError" hidden></div>' +
+    '<aside id="providerOffer" class="rdWelcome" hidden></aside>';
+  hooks.providerOffer();
   if ($("#write")) $("#write").oninput = (e) => (c.write = e.target.value);
   if ($("#note")) $("#note").oninput = (e) => (c.note = e.target.value);
   if ($("#trust")) $("#trust").onchange = (e) => (c.trust = e.target.checked);
+  if ($("#useDirectories")) $("#useDirectories").onchange = (e) => {
+    c.useDirectories = e.target.checked;
+    c.trust = false;
+    form();
+    $("#useDirectories")?.focus();
+  };
   if ($("#targets"))
     $("#targets").onchange = (e) => {
       if (!e.target.value) return;
@@ -888,6 +910,7 @@ function form() {
   $("#composer").hidden = false;
   $("#profile").innerHTML = icon("sliders") + '<span class="cut">' + esc(routeText({ ...s, mode: m })) + "</span>";
   $("#profile").title = l(state.override ? "oneTask" : "defaults");
+  membersButton();
   $("#ctx").title = l("window");
   $("#ctx").innerHTML = icon("context") + "<span>" + esc(l("context")) + "</span>";
   newFoot();
@@ -931,6 +954,10 @@ const parts = (value) =>
 async function newRequest(goal) {
   const info = state.info;
   if (!state.project) {
+    if (wantsProject(goal)) {
+      await beginProject(goal);
+      return;
+    }
     addProject();
     return;
   }
@@ -956,6 +983,8 @@ async function newRequest(goal) {
     root: info.root,
     projectKey: info.key,
     policyVersion: info.policy,
+    directoryRevision: info.directoryRevision,
+    useDirectories: useFolders(),
     settingsRevision: state.settings.revision,
     connectionId: s.connectionId,
     mode,
@@ -970,12 +999,13 @@ async function newRequest(goal) {
     ...(auto ? { trust: info.key, trustFeature: c.trustFeature } : {}),
     ...(c.feature && ["code", "agent"].includes(mode) ? { feature: c.feature } : {}),
     ...state.override,
+    ...routeRequest(),
   };
 }
 
 function prepareView(id = "") {
   const epoch = ++loading;
-  close();
+  if (!hooks.keepInitiative?.()) close();
   if (document.body.classList.contains("full")) expand(false);
   if (media.matches) panel(false);
   savePosition();
@@ -1012,7 +1042,7 @@ async function inspect(project, epoch) {
 }
 actions.rescan = () => inspect(state.project, loading);
 async function fresh(project, remember = true) {
-  const carry = !state.current && !state.project && project ? entry.value : "";
+  const carry = !state.current && !state.project && project && !wantsProject(entry.value) ? entry.value : "";
   const epoch = prepareView();
   state.project = project || null;
   rememberView(project ? destination("project", project.key) : null, true);
@@ -1164,6 +1194,8 @@ function refresh(force = false, switched = false) {
     ])
       if (key in batch) s[key] = batch[key];
     if (batch.teams && !state.current && state.override?.team && !selectedTeam()) form();
+    if (cursor && batch.settings) hooks.connectionsChanged();
+    if (cursor && cursor.seq !== batch.cursor?.seq) hooks.initiativesChanged?.();
     cursor = batch.cursor;
     if (batch.navigation && batch.navigation.revision >= state.navigation.revision)
       state.navigation = batch.navigation;
@@ -1292,7 +1324,32 @@ hooks.preferences = preferences;
 hooks.form = form;
 hooks.refresh = refresh;
 hooks.fresh = fresh;
+hooks.openCreated = async (item, original) => {
+  if (original && !state.current && !state.project && entry.value === original) {
+    entry.value = "";
+    entry.dispatchEvent(new Event("input"));
+    await flush();
+  }
+  await refresh(true);
+  await fresh(selectProject(item.project) || { key: item.project, root: item.root, name: item.name });
+};
 hooks.open = openTask;
+hooks.projects = projects;
+hooks.initiativeTask = async (id) => {
+  await protectInput();
+  await openTask(id);
+};
+hooks.oneTask = async (project, text) => {
+  await protectInput();
+  await fresh(project);
+  if (state.current || state.project?.key !== project.key) return;
+  if (entry.value.trim()) return toast(l("inOccupied"));
+  entry.value = text;
+  entry.dispatchEvent(new Event("input"));
+  await flush();
+  entry.focus();
+  fit();
+};
 hooks.newRequest = newRequest;
 hooks.stop = () => {
   $("#shell").hidden = true;
@@ -1406,6 +1463,7 @@ async function restoreDestination(target) {
 }
 async function start() {
   await refresh();
+  startDiscovery();
   const target = await registerWindow(cursor);
   rail();
   $("#boot").hidden = true;
@@ -1414,7 +1472,20 @@ async function start() {
   document.body.classList.toggle("compact", storage("compact") === "1");
   adapt();
   const last = state.navigation.last;
-  if (sessionStorage.getItem("stolz:studio") === "open") {
+  const jump = sessionStorage.getItem("stolz:studio");
+  if (/^task\/[0-9a-f]{32}$/.test(jump)) {
+    sessionStorage.removeItem("stolz:studio");
+    const id = jump.slice(5);
+    await openTask(id, false);
+    if (state.current?.id === id) {
+      if (state.current.reviewStep) actions.reviewInfo();
+      else await actions.routeMembers($("#members"));
+    }
+  } else if (jump === "projects") {
+    sessionStorage.removeItem("stolz:studio");
+    await fresh(null, false);
+    projectDialog();
+  } else if (sessionStorage.getItem("stolz:studio") === "open") {
     sessionStorage.removeItem("stolz:studio");
     await fresh(null, false);
     await actions.studio($("#studio"));

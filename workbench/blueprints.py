@@ -4,6 +4,7 @@ import json
 import re
 
 from . import api_profiles, api_steps, conversation, materials, operations, profile, providers, teams
+from . import studio_actions as ops
 from .paths import Block, clean, digest
 from .store import compact
 
@@ -58,7 +59,7 @@ def blueprint(value):
         for row in entries(value[kind], maximum):
             keys = ("id", "name", "type")
             if kind == "steps":
-                keys += ("instruction", "accept", "mode", "enabled", "needs", "skills", "next", "tool")
+                keys += ("instruction", "accept", "mode", "enabled", "needs", "skills", "next", "tool", "operation", "options")
             fields(row, keys)
             ident = key(row["id"])
             if ident in seen:
@@ -75,6 +76,7 @@ def blueprint(value):
                             accept=optional(row.get("accept"), 2000),
                             enabled=row.get("enabled", True), needs=needs, skills=list(dict.fromkeys(skills)),
                             mode=choice(row["mode"], MODES), next=choice(row.get("next", "auto"), ("auto", "ask")))
+                ops.configure(item, row)
                 if item["mode"] == "tool":
                     item["tool"] = choice(row.get("tool", "join"), TOOLS)
             result[kind].append(item)
@@ -92,7 +94,7 @@ def bindings(data):
     result = {}
     for ident, raw in rows.items():
         fields(raw, ("connection", "model", "budget", "profile", "profileRevision", "agentProfile"))
-        conn = choice(raw["connection"], ("api", "gigacode", *providers.EXTERNAL))
+        conn = choice(raw["connection"], ("api", "gigacode", "claude", *providers.EXTERNAL))
         fields(raw.get("model", {}), ("id", "effort"))
         model = {k: clean(v, 210) for k, v in raw.get("model", {}).items()}
         stored = dict(connection=conn, model=model, budget=teams.limit(raw.get("budget", 3)))
@@ -100,7 +102,7 @@ def bindings(data):
             stored.update(profile=clean(raw["profile"], 64), profileRevision=raw["profileRevision"])
             if type(stored["profileRevision"]) is not int:
                 raise Block("Проверьте версию подключения.")
-        elif conn in providers.EXTERNAL and raw.get("agentProfile"):
+        elif conn in (*providers.EXTERNAL, "claude") and raw.get("agentProfile"):
             p = raw["agentProfile"]
             fields(p, ("connection", "program", "account", "recipient", "version"))
             stored["agentProfile"] = {k: clean(v, 253) for k, v in p.items()}
@@ -146,6 +148,8 @@ def skeleton(plan):
         mapping[row["id"]] = f"s{i}"
         step = dict(id=f"s{i}", name=f"Шаг {i}", type=row["type"], mode=row["mode"],
                     needs=[mapping[k] for k in row["needs"]], next="ask")
+        if row.get("operation"):
+            step["operation"] = row["operation"]
         if row["mode"] == "tool":
             step["tool"] = row["tool"]
         result["steps"].append(step)
@@ -224,7 +228,7 @@ def owner(task):
                 session=digest(task.get("session") or ""), state=task["state"]) if task else None
 
 
-def resolve(app, task, step, member, limits):
+def resolve(app, task, step, member, limits, *, trial=False):
     mode = step["mode"]
     if step["skills"] and (not task or mode != "author" or not set(step["skills"]) <= set(task["skills"])):
         raise Block("Выберите диалог автора с нужными навыками проекта.")
@@ -259,10 +263,25 @@ def resolve(app, task, step, member, limits):
         app.api_steps.profiles.credential(row)
         if not member["model"].get("id"):
             raise Block("Выберите модель API.")
-    elif not task:
-        providers.checked_profile(teams.adapter_data(member), limits)
-    assignment = teams.resolve(app, member, "documentation", paths)
+    elif not task and member["connection"] != "claude":
+        providers.checked_profile(teams.adapter_data(member), limits, store=app.store)
+    assignment = teams.resolve(app, member, "documentation", paths, studio=True)
     if mode == "api":
+        action = step.get("operation")
+        proof = app.api_steps.profiles.evidence(row, action) if action in ops.NEW else None
+        ops.available(step, row, assignment["model"], trial or proof)
+        if action:
+            assignment["operation"] = action
+            if action in ops.NEW:
+                assignment["adapterVersion"] = ops.ADAPTER
+                assignment["authRef"] = app.api_steps.profiles.generation(row)
+                if action in (*ops.LONG, ops.WATCH):
+                    from . import studio_media
+                    studio_media.decoder()
+                if row.get("videoCancel") and action in ops.LONG:
+                    assignment["videoCancel"] = True
+        if row.get("billing"):
+            assignment["billing"] = row["billing"]
         features = row.get("features", []) if assignment["model"]["id"] == row["model"] else []
         if step["type"] == "image":
             if "generate" not in features or assignment["model"].get("effort"):

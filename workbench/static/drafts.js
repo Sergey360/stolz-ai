@@ -5,6 +5,7 @@ import {
   actions,
   api,
   button,
+  close,
   confirm,
   copy,
   dialog,
@@ -117,6 +118,9 @@ function blank() {
   return { choices: [], text: "" };
 }
 function restore(model, body) {
+  // A local approval belongs to the text in this window. A server draft may
+  // have been composed by someone still looking at a previous recipient.
+  model.recipientStamp = "";
   model.body = body;
   if (!model.form) return;
   let parsed;
@@ -183,6 +187,9 @@ async function persist(model) {
   if (model.operation) return model.operation;
   model.operation = (async () => {
     while (model.saved !== model.body) {
+      // A project-free source link may be a short-lived archive URL. Keep
+      // the entire message in this window until it is handed to setup.
+      if (model.address === "new:blank" && /(:\/\/|git@)/i.test(model.body)) break;
       // A missing status is inconclusive. Keep the reservation across autosave
       // until an explicit retry or an acknowledgement resolves this request.
       const body = model.body,
@@ -219,7 +226,10 @@ function changed(event) {
       ? JSON.stringify(current.answers)
       : "";
     $$("[data-act=answerPart]").forEach((el, i) => el.classList.toggle("filled", ready(current.answers[i])));
-  } else current.body = input.value;
+  } else {
+    if (!current.body) current.recipientStamp = state.current?.routing?.recipientStamp || "";
+    current.body = input.value;
+  }
   clearTimeout(current.timer);
   current.timer = setTimeout(() => persist(current), 350);
   if (question && !event) persist(current);
@@ -286,10 +296,11 @@ async function sync(model) {
   try {
     const reply = await api("draft", { address: model.address });
     if (model.saved !== model.body) return;
+    const changed = model.revision !== reply.revision || model.body !== reply.body;
     model.saved = reply.body;
     model.revision = reply.revision;
     model.error = false;
-    restore(model, reply.body);
+    if (changed) restore(model, reply.body);
     recoverShared(model, reply);
   } catch {
     model.error = true;
@@ -680,6 +691,19 @@ async function submit() {
   const model = current,
     t = state.current,
     body = current.body;
+  const recipientStamp = t?.routing?.recipientStamp || "";
+  if (t && !question && (model.recipientStamp || "") !== recipientStamp) {
+    const recipient = [t.connection?.label || t.connection?.id, t.models?.primary?.id || l("native"),
+      t.models?.primary?.effort].filter(Boolean).join(" · ");
+    confirm("routeCheckDraft", l("routeDraftHelp"), () => {
+      if (current !== model || model.body !== body || state.current?.id !== t.id ||
+          (state.current?.routing?.recipientStamp || "") !== recipientStamp) throw Error(l("error_stale"));
+      model.recipientStamp = recipientStamp;
+      close();
+      return submit();
+    }, "<strong>" + esc(recipient) + "</strong>", l("send"));
+    return;
+  }
   let request;
   model.submitting = true;
   input.disabled = true;
@@ -699,7 +723,7 @@ async function submit() {
     } else
       request = {
         method: "message",
-        data: { ...requestFor(t), node: state.toRoot ? "" : t.focus || "", text: body, token: uid() },
+        data: { ...requestFor(t), recipientStamp, node: state.toRoot ? "" : t.focus || "", text: body, token: uid() },
       };
     if (current !== model || state.entryAddress !== address()) throw Error(l("error_stale"));
     if (model.retry && request.method === model.retry.method) {

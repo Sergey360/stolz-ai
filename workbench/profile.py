@@ -14,11 +14,13 @@ from .paths import (
     Block,
     clean,
     digest,
+    extra_target,
     folder,
     identity,
     inventory,
     read,
     relative,
+    split_directory,
     stamp,
     target,
 )
@@ -54,6 +56,7 @@ def project_rules(p):
             or path.startswith(("//", "\\\\"))
             or not isinstance(config, dict)
             or type(config.get("requireSpec", False)) is not bool
+            or config.get("scenarioExport", "allow") not in ("deny", "structure", "allow")
         ):
             raise ValueError("invalid project rule")
         # A policy root may be temporarily offline. Resolve existing aliases.
@@ -65,12 +68,16 @@ def project_rules(p):
             yield root
 
 
-def requires_spec(p, source, labels=(), note=""):
+def requires_spec(p, source, labels=(), note="", directories=None):
     """Use the source project for a feature, even before a worktree exists."""
     protected = set(project_rules(p))
     parents = {root for root in protected if source.is_relative_to(root)}
     if protected:
-        targets = [source.joinpath(*relative(label)) for label in labels if label != "@note"]
+        targets = []
+        for label in labels:
+            if label != "@note":
+                row, tail = split_directory(label, directories)
+                targets.append(extra_target(source, row, tail, True) if row else source.joinpath(*relative(label)))
         if note:
             targets.append(Path(note))
         for path in targets:
@@ -88,6 +95,7 @@ def policy(home):
             - set(DEFAULT)
             - {
                 "isolatedAgent",
+                "isolatedClaude",
                 "requiredCheck",
                 "requireSpec",
                 "allowedRoots",
@@ -149,7 +157,7 @@ def project(home, value):
         or root == Path.home()
         or root.is_relative_to(pool(home))
         or any(
-            re.fullmatch("aw-trees-[0-9a-f]{12}", part.casefold())
+            re.fullmatch(r"aw-trees-[0-9a-f]{12}|\.stolz-import-[0-9a-f]{32}", part.casefold())
             for part in root.parts
         )
     ):
@@ -193,22 +201,34 @@ def skill_text(root, names):
     return result
 
 
-def instructions(root, labels):
-    dirs = {root}
+def instructions(root, labels, directories=None, note=""):
+    dirs = {(root, root, "")}
     for label in labels:
         if label == "@note":
-            continue
-        current = root
-        for item in relative(label)[:-1]:
+            if not note or Path(note).is_relative_to(root):
+                continue
+            row = next((r for r in directories or [] if Path(note).is_relative_to(r["path"])), None)
+            if not row:
+                continue
+            tail = Path(note).relative_to(row["path"]).as_posix()
+        else:
+            row, tail = split_directory(label, directories)
+        if row:
+            extra_target(root, row, tail, True)
+        base = Path(row["path"]) if row else root
+        prefix = row["alias"] + "/" if row else ""
+        current = base
+        dirs.add((base, base, prefix))
+        for item in relative(tail)[:-1]:
             current = current / item
-            dirs.add(current)
+            dirs.add((current, base, prefix))
     rules = {}
-    for directory in sorted(dirs):
+    for directory, base, prefix in sorted(dirs):
         for name in ("AGENTS.md", "GIGACODE.md"):
             path = directory / name
             content = read(path)
             if content:
-                rules[path.relative_to(root).as_posix()] = clean(content, 40000)
+                rules[prefix + path.relative_to(base).as_posix()] = clean(content, 40000)
     return rules
 
 
@@ -277,7 +297,7 @@ def route_disabled(p, route):
     return route in blocked or (route == "cli" and "steps" in blocked)
 
 
-def create(home, data, feature=None, *, preflight=False):
+def create(home, data, feature=None, *, preflight=False, directories=None):
     p, version = policy(home)
     root = folder(data["root"]) if feature else project(home, data["root"])
     mode = data["mode"]
@@ -349,7 +369,7 @@ def create(home, data, feature=None, *, preflight=False):
     if not isinstance(choice, dict) or (not change and choice):
         raise Block("Для выбранных пунктов укажите изменение OpenSpec")
     source = Path(feature["source"]) if feature else root
-    mandatory = requires_spec(p, source, labels, note)
+    mandatory = requires_spec(p, source, labels, note, directories)
     goal = clean(data["goal"].strip())
     from .models import selection
     from .research import configure
@@ -411,7 +431,12 @@ def create(home, data, feature=None, *, preflight=False):
     )
     if "@note" in labels:
         raise Block("Укажите заметку отдельным полем")
-    t["rules"] = {k: digest(v) for k, v in instructions(root, labels).items()}
+    if directories:
+        from . import directories as access, providers
+
+        t["directories"] = directories
+        access.validate(home, t, p, connection=providers.connection(data).id)
+    t["rules"] = {k: digest(v) for k, v in instructions(root, t["write"], directories, note).items()}
     for label in t["write"]:
         path = target(t, label, True)
         before = read(path)
@@ -445,7 +470,11 @@ def validate(home, t, action=None):
     else:
         r = project(home, t["root"])
     source = Path(t["feature"]["source"]) if t.get("feature") else r
-    mandatory = requires_spec(p, source, t["write"], t.get("note", ""))
+    if t.get("directories"):
+        from . import directories
+
+        directories.validate(home, t, p)
+    mandatory = requires_spec(p, source, t["write"], t.get("note", ""), t.get("directories"))
     if t.get("withoutSpec") and (mandatory or t.get("change") or t.get("scopeChoice") or t.get("spec_version")):
         raise Block("Проверьте обязательность и выбранное изменение OpenSpec")
     if identity(r) != t["root_id"]:
@@ -453,7 +482,7 @@ def validate(home, t, action=None):
     texts = skill_text(r, t["skills"])
     if {k: digest(v) for k, v in texts.items()} != t["skills"]:
         raise Block("Навык изменился. Требуется повторный выбор профиля.")
-    rules = instructions(r, t["write"])
+    rules = instructions(r, t["write"], t.get("directories"), t.get("note"))
     if {k: digest(v) for k, v in rules.items()} != t.get("rules"):
         raise Block("Изменились AGENTS.md или GIGACODE.md. Требуется новая задача.")
     return p, {**texts, **rules}
@@ -492,11 +521,16 @@ def spec_gate(t, check, require_complete=False):
     if not t["change"]:
         raise Block("Не указано изменение OpenSpec")
     root, name = Path(t["root"]), t["change"]
-    cli = executable("openspec")
+    if t.get("specProgram"):
+        from .bootstrap_tools import bound_command
+
+        cli = bound_command(t["specProgram"])
+    else:
+        cli = [executable("openspec")]
     env = dict(os.environ, OPENSPEC_TELEMETRY="0", DO_NOT_TRACK="1")
 
     def get(*args):
-        rc, data = run([cli, *args], root, check, env=env)
+        rc, data = run([*cli, *args], root, check, env=env)
         if rc:
             raise Block("Не пройдена проверка OpenSpec")
         try:
@@ -537,7 +571,7 @@ def spec_gate(t, check, require_complete=False):
     ):
         raise Block("Пункты изменения OpenSpec ещё открыты")
     if run(
-        [cli, "validate", "--all", "--strict", "--no-interactive"], root, check, env=env
+        [*cli, "validate", "--all", "--strict", "--no-interactive"], root, check, env=env
     )[0]:
         raise Block("Строгая валидация OpenSpec не прошла")
     return state["progress"]

@@ -9,6 +9,10 @@ use gpui::{prelude::*, *};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+#[path = "shutdown.rs"]
+mod shutdown;
+pub use shutdown::{Command as StopCommand, Screen as StopScreen};
+
 #[cfg(windows)]
 #[path = "tray_windows.rs"]
 mod platform;
@@ -43,11 +47,13 @@ pub enum Action {
     ShellReset,
     PermissionDenied,
     #[cfg(windows)]
-    Park(WindowId),
+    Park(WindowId, Option<u64>),
     Closed(WindowId),
     Tick,
     Reply(Option<Value>),
-    Reconnect,
+    Reconnect(WindowId),
+    Stop(WindowId, StopCommand, u64),
+    StopReply(u64, Option<Value>),
     #[cfg(feature = "lab")]
     Test(String),
 }
@@ -67,10 +73,24 @@ pub struct Status {
 
 impl Status {
     pub fn label(&self, key: &str) -> String {
-        self.words[key].as_str().unwrap_or("Stolz AI").to_owned()
+        self.words[key]
+            .as_str()
+            .unwrap_or(match key {
+                "trayOpen" => "Открыть / Open",
+                "trayQuit" => "Выйти из Desktop / Exit Desktop",
+                "trayOffline" => "Нет связи / Offline",
+                _ => "Stolz AI",
+            })
+            .to_owned()
     }
     #[cfg(not(target_os = "linux"))]
     pub fn menu(&self, hotkey: bool) -> Vec<(String, Action, bool)> {
+        if self.words.is_null() {
+            return vec![
+                (self.label("trayOpen"), Action::Open, false),
+                (self.label("trayQuit"), Action::Exit, false),
+            ];
+        }
         let shortcut = if self.keys && !hotkey {
             "trayConflict"
         } else {
@@ -133,7 +153,6 @@ pub struct Panel {
     pub tx: Sender<Action>,
     pub status: Status,
     pub supported: Capability,
-    pub intro: bool,
     pub denied: bool,
     pub gap: bool,
     pub suspended: bool,
@@ -161,6 +180,7 @@ struct Shell {
     empty: Option<WindowHandle<Desktop>>,
     native: platform::Native,
     source: Worker,
+    stop: shutdown::Control,
     opts: Options,
     panel: Panel,
     profile: String,
@@ -173,6 +193,8 @@ struct Shell {
     cycle: u64,
     busy: bool,
     online: bool,
+    retry: Vec<WindowId>,
+    restart_pending: bool,
     request: Option<&'static str>,
     pending: Option<&'static str>,
     #[cfg(feature = "lab")]
@@ -310,11 +332,11 @@ impl Shell {
     }
 
     fn reconnect(&mut self, cx: &mut AsyncApp) {
-        if self.busy {
+        if self.busy || self.stopping() {
             return;
         }
         let mut options = self.opts.clone();
-        options.existing = true;
+        options.existing |= self.retry.is_empty();
         options.indicator = true;
         self.source = Worker::new(options);
         self.poll(cx);
@@ -328,6 +350,10 @@ impl Shell {
     }
 
     fn forget(&mut self, id: WindowId) {
+        self.retry.retain(|requested| *requested != id);
+        if self.retry.is_empty() {
+            self.restart_pending = false;
+        }
         self.windows.retain(|v| v.window_id() != id);
         self.view = self.windows.last().copied();
         self.panel.multiple = self.windows.len() > 1;
@@ -392,12 +418,13 @@ impl Shell {
         self.instance += 1;
         let worker = self.hub.window(self.instance, 1);
         let panel = self.panel.clone();
+        let connecting = self.profile.is_empty() && self.busy;
         #[cfg(windows)]
         if let Some(empty) = self.empty.take() {
             let next = AnyWindowHandle::from(empty).update(cx, |_, w, cx| {
                 w.replace_root(cx, |w, cx| {
                     let mut view = Desktop::new(options, worker, w, cx);
-                    view.attach(panel, action);
+                    view.attach(panel, action, connecting);
                     view
                 });
                 if !testing {
@@ -449,7 +476,7 @@ impl Shell {
                 w.set_window_title("Stolz AI");
                 cx.new(|cx| {
                     let mut view = Desktop::new(options, worker, w, cx);
-                    view.attach(panel, action);
+                    view.attach(panel, action, connecting);
                     view
                 })
             })
@@ -478,6 +505,21 @@ impl Shell {
             a
         };
         match action {
+            Action::Stop(id, command, generation) => self.stop_action(id, command, generation, cx),
+            Action::StopReply(generation, reply) => return self.stop_reply(generation, reply, cx),
+            Action::Refresh
+            | Action::Tick
+            | Action::New(_)
+            | Action::Reconnect(_)
+            | Action::Toggle(_)
+            | Action::Notice(_)
+            | Action::Inbox
+                if self.stopping() => {}
+            Action::Open if self.stopping() => {
+                if let Some(view) = self.view {
+                    let _ = view.update(cx, |_, w, _| w.activate_window());
+                }
+            }
             Action::Refresh => self.refresh_windows(cx),
             Action::Activated(id) => {
                 if let Some(view) = self.windows.iter().copied().find(|h| h.window_id() == id) {
@@ -533,8 +575,20 @@ impl Shell {
                 return false;
             }
             #[cfg(windows)]
-            Action::Park(id) => {
+            Action::Park(id, discard) => {
+                self.closing_view(id, cx);
                 if let Some(view) = self.windows.iter().copied().find(|h| h.window_id() == id) {
+                    // The click can race a change of editor or stop confirmation.
+                    if !view
+                        .update(cx, |d, w, cx| d.allow_park(discard, w, cx))
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                    if self.stopping() {
+                        let _ = view.update(cx, |_, w, _| w.remove_window());
+                        return self.windows.len() > 1;
+                    }
                     if self.windows.len() > 1 {
                         self.forget(id);
                         self.inform(cx);
@@ -557,22 +611,19 @@ impl Shell {
                     if parked {
                         self.forget(id);
                         self.empty = Some(view);
-                        self.panel.intro = false;
                     }
                 }
             }
             Action::Closed(id) => {
+                self.closing_view(id, cx);
                 #[cfg(windows)]
                 if self.empty.is_some_and(|handle| handle.window_id() == id) {
                     self.empty = None;
                 }
                 self.forget(id);
                 self.inform(cx);
-                if self.windows.is_empty() {
-                    self.panel.intro = false;
-                    if !self.panel.supported.tray {
-                        return false;
-                    }
+                if self.windows.is_empty() && (self.stopping() || !self.panel.supported.tray) {
+                    return false;
                 }
             }
             Action::ShellReset => {
@@ -604,12 +655,42 @@ impl Shell {
             }
             Action::Toggle(key) => self.toggle(key, cx),
             Action::Tick if self.online => self.poll(cx),
-            Action::Reply(reply) => self.reply(reply, cx),
+            Action::Reply(reply) => {
+                self.reply(reply, cx);
+                if std::mem::take(&mut self.restart_pending) {
+                    self.reconnect(cx);
+                } else {
+                    for id in std::mem::take(&mut self.retry) {
+                        if let Some(view) = self.windows.iter().find(|h| h.window_id() == id) {
+                            let _ = view.update(cx, |d, w, cx| {
+                                if self.online {
+                                    if d.options.profile.is_empty() {
+                                        d.options.profile.clone_from(&self.profile);
+                                    }
+                                    d.connected(w, cx);
+                                } else {
+                                    d.connection_failed(cx);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
             Action::PermissionDenied => {
                 self.panel.denied = true;
                 self.inform(cx)
             }
-            Action::Reconnect => self.reconnect(cx),
+            Action::Reconnect(id) => {
+                if self.windows.iter().any(|w| w.window_id() == id) && !self.retry.contains(&id) {
+                    // One explicit launch can serve all requesting windows.
+                    self.retry.push(id);
+                    if !self.busy {
+                        self.reconnect(cx);
+                    } else if self.retry.len() == 1 {
+                        self.restart_pending = true;
+                    }
+                }
+            }
             #[cfg(feature = "lab")]
             Action::Test(name) => return self.exercise(&name, cx).await,
             _ => {}
@@ -689,8 +770,14 @@ async fn manage(
     if opts.smoke {
         eprintln!("Desktop check: profile identity received.");
     }
+    let mut opts = opts;
+    opts.identity = key.to_owned();
     let native = match platform::Native::new(key, tx.clone()) {
         Ok(Some(own)) => own,
+        // A lab guest deliberately activates an existing fixture window.
+        // Package acceptance, in contrast, must actually render its own window.
+        #[cfg(feature = "lab")]
+        Ok(None) if opts.lab.is_some() => return true,
         Ok(None) => return !opts.smoke,
         Err(()) => return false,
     };
@@ -698,7 +785,6 @@ async fn manage(
         tx: tx.clone(),
         status: Status::default(),
         supported: Capability::default(),
-        intro: true,
         denied: false,
         gap: false,
         suspended: false,
@@ -709,6 +795,7 @@ async fn manage(
         empty: None,
         native,
         source,
+        stop: shutdown::Control::default(),
         hub: Hub::new(opts.clone()),
         opts,
         panel,
@@ -721,28 +808,34 @@ async fn manage(
         cycle: 0,
         busy: false,
         online: false,
+        retry: Vec::new(),
+        restart_pending: false,
         request: None,
         pending: None,
         #[cfg(feature = "lab")]
         runs: 0,
     };
+    // Show an immediately closable local surface while the owner authenticates.
+    // The workspace cannot sync until the indicator has confirmed the profile.
     if shell.opts.smoke {
         eprintln!("Desktop check: profile claimed, requesting initial state.");
-    }
-    // Do not race the service owner against the window's initial read.
-    if !shell.source.request(json!({"op":"pulse","allow":false})) {
-        return false;
-    }
-    let initial = shell.source.replies.recv().await.ok();
-    if shell.opts.smoke {
+        if !shell.source.request(json!({"op":"pulse","allow":false})) {
+            return false;
+        }
+        let initial = shell.source.replies.recv().await.ok();
         eprintln!("Desktop check: applying initial menu state.");
-    }
-    shell.reply(initial, cx);
-    if shell.opts.smoke {
+        shell.reply(initial, cx);
         eprintln!("Desktop check: opening the task window.");
+    } else {
+        shell.transmit(json!({"op":"pulse","allow":false}), cx);
     }
     if !shell.reveal(cx, None).await {
         return false;
+    }
+    if !shell.opts.smoke
+        && let Some(view) = shell.view
+    {
+        shell.retry.push(view.window_id());
     }
     #[cfg(all(feature = "portable", not(feature = "lab")))]
     if shell.opts.smoke {
@@ -844,20 +937,22 @@ async fn verify_portable_window(handle: WindowHandle<Desktop>, cx: &mut AsyncApp
         }
         if ready && !requested {
             let ack = frame.clone();
-            requested = raw.update(cx, |_, w, cx| {
-                if !w.is_visible() || w.viewport_size().width <= px(400.) {
-                    return false;
-                }
-                w.draw(cx).clear(cx);
-                // A draw alone builds the scene without exercising presentation.
-                // Keep the native window open through the next two frame callbacks.
-                w.on_next_frame(move |w, _| {
-                    w.on_next_frame(move |w, _| ack.set(w.is_visible()));
+            requested = raw
+                .update(cx, |_, w, cx| {
+                    if !w.is_visible() || w.viewport_size().width <= px(400.) {
+                        return false;
+                    }
+                    w.draw(cx).clear(cx);
+                    // A draw alone builds the scene without exercising presentation.
+                    // Keep the native window open through the next two frame callbacks.
+                    w.on_next_frame(move |w, _| {
+                        w.on_next_frame(move |w, _| ack.set(w.is_visible()));
+                        w.refresh();
+                    });
                     w.refresh();
-                });
-                w.refresh();
-                true
-            }).unwrap_or(false);
+                    true
+                })
+                .unwrap_or(false);
         }
     }
     false
@@ -906,7 +1001,7 @@ impl Shell {
                     "activate" => self.panel.emit(Action::Activated(handle.window_id())),
                     "close" => {
                         #[cfg(windows)]
-                        self.panel.emit(Action::Park(handle.window_id()));
+                        self.panel.emit(Action::Park(handle.window_id(), None));
                         #[cfg(not(windows))]
                         handle
                             .update(cx, |_, w, _| w.remove_window())
@@ -996,7 +1091,7 @@ impl Shell {
             "close" => {
                 let view = self.view.ok_or("window")?;
                 #[cfg(windows)]
-                self.panel.emit(Action::Park(view.window_id()));
+                self.panel.emit(Action::Park(view.window_id(), None));
                 #[cfg(not(windows))]
                 view.update(cx, |_, w, _| w.remove_window())
                     .map_err(|_| "close")?;

@@ -209,7 +209,7 @@ class Portable(unittest.TestCase):
             self.assertIn(target + ": ${{ steps.binding.outputs." + target + " }}", workflow)
         self.assertNotIn("--versioned-dirs", workflow)
         self.assertIn("python -u -m desktop.accept --x11", workflow)
-        self.assertRegex(workflow, r"ref: [0-9a-f]{40} # 2\.9\.0\n +path: previous\n")
+        self.assertRegex(workflow, r"ref: [0-9a-f]{40} # 2\.10\.0\n +path: previous\n")
         self.assertIn("path: accepted/Stolz-AI-", workflow)
         self.assertIn("github.run_attempt", workflow)
         self.assertIn("GITHUB_REF_NAME", workflow)

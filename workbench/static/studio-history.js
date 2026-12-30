@@ -16,7 +16,7 @@ export function historyFor(run, describe) {
     const a = run.attempts.find((r) => r.id === m.by);
     return a?.actual?.id || dest(a?.assignment) || tr(a?.mode || "manual");
   };
-  const canChange = !["unknown","author","stopped"].includes(run.state);
+  const canChange = !run.trial && !["unknown","author","stopped","polling","remote","remotePaused","cancelling"].includes(run.state);
   function denied(ref) {
     const seen = new Set(), todo = [ref];
     while (todo.length) {
@@ -55,6 +55,9 @@ export function historyFor(run, describe) {
     const save = button("stDownload",tr("GetFile"),"down","subButton",tag(ref));
     if (binary(m.type)) return `<div class="stAttachment">${fileLabel(m)}
       ${m.type === "image" ? `<img data-value="${ref}" class="stPreviewImage" alt="${esc(m.name)}">` : ""}
+      ${["audio","video"].includes(m.type) ? `<${m.type} controls preload="metadata" playsinline
+        class="stPlayer" data-value="${ref}" aria-label="${esc(m.name+" · "+v(m))}"></${m.type}>
+        <p role="status" hidden>${esc(l("spUnsupported"))}</p>` : ""}
       ${save}</div>`;
     if (full && m.type === "text") return `<div class="stOutput md" data-value="${ref}"></div>
         <details><summary>${esc(l("source"))}</summary><pre class="stOutput" data-value="${ref}"></pre></details>`;
@@ -95,7 +98,7 @@ export function historyFor(run, describe) {
         ${access(ref)}</div>` : ""}</section>`;
   }
   function access(ref) {
-    if (run.state === "stopped") return "";
+    if (run.state === "stopped" || run.trial) return "";
     return button("stAccess",tr(meta(ref).restricted ? "Permit":"Restrict"),"","stAccess",tag(ref));
   }
   function result(row, compare) {

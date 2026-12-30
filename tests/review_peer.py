@@ -99,6 +99,18 @@ if stream:
         tools=["write_file"] if native or mode == "unsafe" else [],
         mcp_servers=[],
     )
+if mode in ("quota", "quota-next", "quota-partial", "quota-text", "quota-no-session") and (
+    mode != "quota-next" or data.get("decisions") or data.get("initialGoal")
+):
+    error = dict(type="result", is_error=True, code="quota_exceeded", session_id=sid)
+    if mode == "quota-text":
+        error.update(result="quota_exceeded", code="error")
+    if mode == "quota-partial":
+        error.update(result="some text")
+    if mode == "quota-no-session":
+        error.pop("session_id")
+    emit(**error)
+    sys.exit(1)
 if review:
     assert not native and not resume and stream
     assert Path.cwd().name.startswith("stolz-review-")
@@ -148,7 +160,10 @@ else:
     desired = "def price(x):\n    return " + expression + "\n"
     report = "PRIVATE " + ("after review" if feedback else "draft")
     if mode == "optional" and data.get("initialGoal") and not feedback:
-        assert data["goal"] == "А сегодня?" and not data["decisions"]
+        if data["goal"] == "Проверь ещё раз.":
+            assert data["decisions"] == ["А сегодня?"]
+        else:
+            assert data["goal"] == "А сегодня?" and not data["decisions"]
         result = "Reply only" if native else json.dumps(dict(op="finish", text="Reply only"))
     elif native:
         Path("fees.py").write_text(desired, encoding="utf-8")

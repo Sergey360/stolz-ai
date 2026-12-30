@@ -70,7 +70,17 @@ def reviewer(data, p):
         raise Block("Для рецензента выберите от одного до пяти раундов")
     model = cfg.get("model", "inherit")
     if model != "inherit":
-        model = _choice(model, data)
+        assignments = data.get("routing")
+        pinned = (assignments.get("pinnedReviewer")
+                  if isinstance(assignments, dict) and data.get("authorEpoch") else None)
+        if pinned:
+            from .teams import adapter_data
+
+            if model != pinned["model"]:
+                raise Block("Изменилась модель назначенного рецензента.")
+            model = _choice(model, adapter_data(pinned))
+        else:
+            model = _choice(model, data)
     if cfg["enabled"]:
         if data["route"] not in ("auto", "cli") or {
             "review",
@@ -125,6 +135,33 @@ def diagnostic(*, author=False):
         if author:
             raise LostReply("Истекло время сеанса с выбранной моделью GigaCode.") from None
         raise Block("Истекло время сеанса с выбранной моделью GigaCode.") from None
+
+
+class ManagedReply:
+    """Observe only a refusal immediately after the validated stream greeting."""
+
+    def __init__(self, child, sid, model):
+        self.child, self.sid, self.model, self.events = child, sid, model, 0
+
+    def send(self, *args, **kw):
+        return self.child.send(*args, **kw)
+
+    def read(self, *args):
+        import json
+
+        from .agent_protocol import unique
+        from .runner import QuotaRejected
+
+        line = self.child.read(*args)
+        self.events += 1
+        if self.events <= 2 and line:
+            try:
+                event = json.loads(line, object_pairs_hook=unique)
+            except (ValueError, RecursionError):
+                return line  # The session parser rejects malformed frames.
+            if self.events == 2 and giga.quota_refusal(event, self.sid, self.model):
+                raise QuotaRejected()
+        return line
 
 
 class MonitoredSession(Session):
@@ -262,6 +299,7 @@ def controlled(
     with diagnostic(author=True), Child(args, cwd, _env()) as child:
         session = connect(child, cwd, deadline, check, config, previous)
         before_send()
+        session.child = ManagedReply(child, session.sid, config["id"])
         reply, _ = session.respond(config["id"], prompt, lambda _: None)
         check()
         t.setdefault("appliedModels", {})[role] = config

@@ -3,7 +3,7 @@
 import threading
 from contextlib import contextmanager
 
-from . import conversation, models, providers, turns, window
+from . import clients, conversation, models, providers, turns, window
 from .agent_protocol import CHANGED, CHOICE, guarded
 from .paths import Block, digest
 from .profile import policy, validate
@@ -22,7 +22,7 @@ class ManagedAgent:
 
     def command(self):
         providers.allowed(policy(self.app.home)[0], self.identity.id)
-        return [providers.executable(self.identity.id)]
+        return [clients.selected(self.app.store, self.identity.id, providers.executable)]
 
     @guarded
     def catalog(self):
@@ -47,7 +47,7 @@ class ManagedAgent:
                 data = dict(models=rows, profile=client.binding)
                 providers.checked_profile(dict(
                     route="cli", connectionId=self.identity.id, agentProfile=client.binding,
-                ), p)
+                ), p, store=self.app.store)
                 return data
         finally:
             self.lock.release()
@@ -167,7 +167,7 @@ class Dialog:
             with app.store.mutex:
                 self.check()
                 limits, _ = validate(app.home, task)
-                providers.checked_profile(task, limits, isolated_context(task))
+                providers.checked_profile(task, limits, isolated_context(task), app.store)
                 if fresh:
                     app.bind(task, client.sid, "new" if not previous else "resume")
                 else:

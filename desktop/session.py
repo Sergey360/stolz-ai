@@ -17,7 +17,7 @@ from pathlib import Path
 from workbench.__main__ import location
 from workbench.desktop_link import Local, Offline, Refused, principal
 from workbench.giga import wire
-from workbench.paths import Block, digest, folder
+from workbench.paths import Block, digest
 
 WORDS = """new projects projectList inbox attention caughtUp more send continue answerHint
 analysis queued running done cancelled planning review paused blocked manual ready
@@ -36,7 +36,7 @@ windowAnswerChanged windowProtect error_windowTarget windowFailed windowKeep win
 trayOpen trayInbox trayQuestions trayAction trayResult trayQuestion trayBatch
 trayQuit trayShortcut trayConflict trayEnable trayNotify trayOffline
 trayNoIcon trayGap trayBackground trayClose trayOptions trayConfirmExit trayOs
-trayNoAccess trayConfirm desktopPipelines error_browser
+trayNoAccess trayConfirm desktopPipelines dirBrowser routeMembers error_browser
 removeTask removeStage removeTaskTitle removeStageTitle removeTaskHelp
 removeFiles removeStageHelp removeKeep removeErase removeStageHistory
 removeEraseHelp removeObligations removeLast removeBusy removePending
@@ -45,7 +45,11 @@ removeConsumers removeDependents removeAborted removeDone removeStageDone
 removeWarning removeLost removeDraft removeDetached removeAction removePlan
 removePrevious removeAlert removeChoice removeTaskName removeStageName
 removeBack removeEmpty removeSpec
-desktopSave desktopView desktopList desktopCurrent desktopAbandon clearDraftHelp yes no cli acp auto"""
+desktopStop stopScope stopPreview stopBusy stopIdle stopWarn
+stopFormat stopKeep stopAnyway stopRunning stopWaiting stopScenarios
+stopInitiatives stopTransfers stopMessages stopOperations stopDraft stopStale
+stopRefresh stopOffline stopPending stopDelayed stopLost stopCheck
+desktopCheckRecipient desktopRecipientChanged desktopSave desktopView desktopList desktopCurrent desktopAbandon clearDraftHelp yes no cli acp auto"""
 
 
 @lru_cache(maxsize=2)
@@ -126,6 +130,8 @@ def current(record):
         "id", "manual" if record.get("route") == "manual" else "gigacode"
     )
     item["address"] = destination(record)
+    item["recipientStamp"] = (record.get("routing") or {}).get("recipientStamp", "")
+    item["authorModel"] = ((record.get("models") or {}).get("primary") or {}).get("id", "")
     plan = record.get("plan") or {}
     item["stages"] = [
         subset(row, "id", "title", "state") for row in plan.get("items", [])
@@ -138,6 +144,50 @@ def current(record):
             record["question"], "id", "items", "auto", "background"
         )
     return item
+
+
+class StopControl:
+    """A fresh authenticated pipe per dialog. No queue access, no implicit start."""
+
+    def __init__(self, client):
+        self.client = client
+        self.offer = None
+        self.receipt = None
+
+    def act(self, data):
+        from workbench.service_owner import completed
+
+        op = data["op"]
+        if op == "preview-stop" and self.offer is None and not self.receipt:
+            profile = data["profile"]
+            value = self.client.call("desktop-power", profile=profile)
+            self.offer = profile, value["ticket"], value["busy"]
+            return subset(value, "busy", "counts")
+        if op == "confirm-stop" and self.offer:
+            profile, ticket, busy = self.offer
+            self.offer = None
+            if data != dict(op=op, interrupt=busy) or data["interrupt"] is not busy:
+                raise Refused("stale")
+            self.receipt = digest(ticket)
+            try:
+                self.client.call("desktop-power", profile=profile, ticket=ticket,
+                                 confirmed=True, interrupt=busy)
+            except Refused:
+                self.receipt = None
+                raise
+            except Exception:
+                # The service might have accepted the decision before the socket
+                # was lost. Keep the receipt and observe it without resending.
+                pass
+        elif op != "check-stop" or not self.receipt:
+            raise Refused("input")
+        until = time.monotonic() + 1.5
+        while True:
+            if completed(self.client.home, self.receipt):
+                return {"stopped": True}
+            if time.monotonic() >= until:
+                return {"stopped": False}
+            time.sleep(0.10)
 
 
 class Indicator:
@@ -615,6 +665,7 @@ class Session:
         task = self.check_target(data)
         if (
             task.get("released")
+            or task.get("recipientStamp", "") != (data.get("recipientStamp") or "")
             or task.get("exerciseKind")
             or task.get("uncertain")
             or task["state"] in ("cancelled", "planning")
@@ -658,6 +709,7 @@ class Session:
                     id=self.id,
                     node=task.get("focus", ""),
                     revision=task["revision"],
+                    recipientStamp=task.get("recipientStamp", ""),
                     text=body,
                     token=token,
                 )
@@ -701,6 +753,7 @@ class Session:
             "root": project["root"],
             "projectKey": key,
             "policyVersion": detail["policy"],
+            "directoryRevision": detail.get("directoryRevision", 0),
             "settingsRevision": self.settings["revision"],
             "mode": "analysis",
             "connectionId": self.settings["connectionId"],
@@ -809,8 +862,11 @@ class Session:
                 if exc.code != "windowTarget" or not self.window:
                     raise
                 return self.unavailable()
-        if op == "studio":
-            grant = self.call("desktop-studio")
+        if op in ("studio", "projects-browser", "task-browser"):
+            page = "projects" if op == "projects-browser" else "studio"
+            if op == "task-browser" and (not self.id or data.get("id") != self.id):
+                raise Refused("stale")
+            grant = self.call("desktop-studio", **({"handoff": self.id} if op == "task-browser" else {}))
             port, ticket = grant.get("port"), grant.get("ticket")
             if (
                 type(port) is not int or not 1 <= port <= 65535
@@ -819,7 +875,7 @@ class Session:
             ):
                 raise Refused("browser")
             try:
-                if webbrowser.open_new_tab(f"http://127.0.0.1:{port}/_stolz/studio#{ticket}"):
+                if webbrowser.open_new_tab(f"http://127.0.0.1:{port}/_stolz/{page}#{ticket}"):
                     return {"opened": True}
             except (webbrowser.Error, OSError, ValueError):
                 pass
@@ -896,65 +952,61 @@ class Session:
 
 
 def connect(home, *, start):
-    """Only start the installed controller when the profile has no registration."""
+    """Only initial launch and an explicit reconnect may start the controller."""
+    from workbench.service_owner import prepare_directory, stamp
+
     home = Path(home)
-    if (
-        not home.is_absolute()
-        or ".." in home.parts
-        or home == home.parent
-        or str(home).startswith(("//", "\\\\"))
-    ):
-        raise Offline()
-    if not os.path.lexists(home):
-        if not start:
-            raise Offline()
-        folder(str(home.parent))
-        home.mkdir(mode=0o700, exist_ok=True)
-    home = folder(str(home))
+    if not start:
+        return Local(home)
+    home = prepare_directory(home)
     marker = home / "service.json"
-    if not os.path.lexists(marker) and start:
-        executable = Path(sys.executable)
-        program = Path(sys.argv[0]).resolve(strict=True)
-        if program.suffix != ".pyz":
-            raise Offline()
-        extra = (
-            {"creationflags": subprocess.CREATE_NO_WINDOW}
-            if os.name == "nt"
-            else {"start_new_session": True}
-        )
-        process = subprocess.Popen(
-            [
-                str(executable),
-                "-I",
-                "-B",
-                "-X",
-                "utf8",
-                str(program),
-                "--home",
-                str(home),
-                "--no-browser",
-                "--window-owner",
-                "start",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            cwd=program.parent,
-            **extra,
-        )
-        until = time.monotonic() + 10
-        while time.monotonic() < until:
-            if marker.exists():
-                try:
-                    client = Local(home)
-                    client.call("ping")
-                    return client
-                except (Offline, OSError):
-                    pass
-            if process.poll() is not None:
-                break
-            time.sleep(0.075)
-    return Local(home)
+    previous = stamp(marker)
+    if previous:
+        client = Local(home)
+        try:
+            client.call("ping")
+            return client
+        except ConnectionRefusedError:
+            if stamp(marker) != previous:
+                return Local(home)
+    executable = Path(sys.executable)
+    program = Path(sys.argv[0]).resolve(strict=True)
+    if program.suffix != ".pyz":
+        raise Offline()
+    extra = (
+        {"creationflags": subprocess.CREATE_NO_WINDOW}
+        if os.name == "nt"
+        else {"start_new_session": True}
+    )
+    process = subprocess.Popen(
+        [
+            str(executable), "-I", "-B", "-X", "utf8", str(program),
+            "--home", str(home), "--no-browser", "--window-owner",
+            *(["--window-recovery", previous] if previous else []),
+            "start",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=program.parent,
+        **extra,
+    )
+    # A launcher losing the profile lock can exit successfully before the winner
+    # publishes its address. Never probe the old port repeatedly or replay work.
+    until = time.monotonic() + 12
+    while time.monotonic() < until:
+        try:
+            current = stamp(marker)
+            if current and current != previous:
+                client = Local(home)
+                client.call("ping")
+                return client
+        except (FileNotFoundError, ConnectionRefusedError):
+            pass
+        if process.poll() not in (0, None):
+            break
+        time.sleep(0.075)
+    raise Offline()
 
 
 def execute(service, request):
@@ -970,6 +1022,7 @@ def main():
     parser = argparse.ArgumentParser(prog="Stolz AI")
     parser.add_argument("--home", type=Path)
     parser.add_argument("--existing", action="store_true")
+    parser.add_argument("--profile-id", help=argparse.SUPPRESS)
     parser.add_argument("--fixture", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--indicator", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -981,6 +1034,9 @@ def main():
             raise Offline()
         service = None
         home = args.home or location()
+        handle = digest(wire([principal(), os.path.normcase(str(home.resolve()))]))
+        if args.profile_id and args.profile_id != handle:
+            raise Offline()
         while True:
             line = sys.stdin.buffer.readline(512_001)
             if not line:
@@ -990,22 +1046,25 @@ def main():
             request = json.loads(line)
             if service is None:
                 if args.indicator and request == {"op": "identity"}:
-                    handle = digest(
-                        wire([principal(), os.path.normcase(str(home.resolve()))])
-                    )
                     sys.stdout.buffer.write(
                         wire({"ok": True, "value": handle}).encode("ascii") + b"\n"
                     )
                     sys.stdout.buffer.flush()
                     continue
-                initial = "pulse" if args.indicator else "sync"
-                if not isinstance(request, dict) or request.get("op") != initial:
+                if not isinstance(request, dict):
+                    raise Offline()
+                power = (request.get("op") == "preview-stop" and args.existing
+                         and args.profile_id and not args.indicator)
+                initial = "preview-stop" if power else "pulse" if args.indicator else "sync"
+                if request.get("op") != initial:
                     raise Offline()
                 client = connect(home, start=not args.existing)
                 # Only a disposable lab service can accept scripted input.
                 if args.fixture and client.call("native-trial") != {"isolated": True}:
                     raise Offline()
-                if args.indicator:
+                if power:
+                    service = StopControl(client)
+                elif args.indicator:
                     service = Indicator(client)
                 elif "channel" in request:
                     service = WindowPool(client)

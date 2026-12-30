@@ -4,7 +4,7 @@ import base64
 import time
 import uuid
 
-from . import materials as mat
+from . import materials as mat, studio_actions as ops, studio_media as media
 from .paths import Block
 
 CHUNK = 384 * 1024
@@ -14,20 +14,70 @@ EXPIRED = "Промежуточная загрузка недоступна. В�
 FULL = "Закончите предыдущие загрузки. Лимит временных файлов составляет 48 МиБ."
 
 
-def expire(app):
+def discard(app, token):
+    item = app.staging.get(token)
+    if item and item.get("checking"):
+        item["discard"] = True
+        return
+    app.staging.pop(token, None)
+    if item and item.get("stream") is not None:
+        item["stream"].close()
+
+
+def expire(app, *, all_files=False):
     now = time.monotonic()
     for key, entry in tuple(app.staging.items()):
-        if entry["expires"] <= now:
-            del app.staging[key]
+        if all_files or entry["expires"] <= now:
+            discard(app, key)
 
 
 def safe(app, value):
     profiles = app.api_steps.profiles
-    if profiles.contains_key(value.data) or profiles.contains_key(value.meta):
+    if isinstance(value.data, media.Spool):
+        tail = b""
+        for chunk in value.data.chunks():
+            if profiles.contains_key(tail + chunk):
+                raise Block(mat.SECRET)
+            tail = (tail + chunk)[-2048:]
+    elif profiles.contains_key(value.data):
+        raise Block(mat.SECRET)
+    if profiles.contains_key(value.meta):
         raise Block(mat.SECRET)
 
 
-def part(app, data):
+def upload(app, data):
+    """Do not hold the service lock while decoding a user-provided clip."""
+    from . import blueprints
+
+    with app.store.mutex:
+        app.authorize()
+        blueprints.authority(app, None)
+        result = part(app, data, defer_video=True)
+        if isinstance(result, dict):
+            return result
+        token, entry = result
+        if getattr(app, "decoding", False):
+            discard(app, token)
+            raise Block("Дождитесь проверки предыдущего видео.")
+        entry["checking"] = app.decoding = True
+    try:
+        value = mat.binary("video", entry["name"], entry["stream"])
+        with app.store.mutex:
+            app.authorize()
+            blueprints.authority(app, None)
+            if entry.get("discard") or entry["expires"] <= time.monotonic() or app.shutdown.is_set():
+                raise Block(EXPIRED)
+            safe(app, value)
+            entry["value"] = value
+            return dict(upload=token, offset=entry["size"], size=entry["size"], complete=True, **value.meta)
+    finally:
+        with app.store.mutex:
+            entry["checking"] = app.decoding = False
+            if entry.get("discard") or "value" not in entry:
+                discard(app, token)
+
+
+def part(app, data, *, defer_video=False):
     expire(app)
     try:
         block = base64.b64decode(data["chunk"], validate=True)
@@ -45,23 +95,40 @@ def part(app, data):
         if len(app.staging) >= 96 or size + sum(row["size"] for row in app.staging.values()) > MEMORY:
             raise Block(FULL)
         token = uuid.uuid4().hex
-        app.staging[token] = dict(size=size, name=mat.filename(data["name"]), type=data["type"],
-                                  expires=time.monotonic() + TTL, raw=bytearray())
+        name = mat.filename(data["name"])
+        stream = None
+        if data["type"] == "video":
+            media.trusted_decoder(app)
+        if data["type"] in ops.MEDIA:
+            media.quota(app, size)
+            stream = media.Spool(app.store.home, size)
+        app.staging[token] = dict(size=size, name=name, type=data["type"], stream=stream,
+                                  expires=time.monotonic() + TTL, raw=stream if stream is not None else bytearray())
     entry = app.staging.get(token)
     if entry is None:
         raise Block(EXPIRED)
     raw = entry.get("raw")
     if raw is None or len(raw) != data["offset"] or len(raw) + len(block) > entry["size"]:
         raise Block(mat.INVALID)
-    raw.extend(block)
+    try:
+        if isinstance(raw, media.Spool):
+            raw.append(block)
+        else:
+            raw.extend(block)
+    except Exception:
+        discard(app, token)
+        raise
     entry["expires"] = time.monotonic() + TTL
     if len(raw) != entry["size"]:
         return dict(upload=token, offset=len(raw), complete=False)
+    if defer_video and entry["type"] == "video":
+        entry.pop("raw")
+        return token, entry
     try:
-        value = mat.binary(entry["type"], entry["name"], bytes(raw))
+        value = mat.binary(entry["type"], entry["name"], raw if isinstance(raw, media.Spool) else bytes(raw))
         safe(app, value)
     except Exception:
-        del app.staging[token]
+        discard(app, token)
         raise
     entry.pop("raw")
     entry["value"] = value
@@ -94,7 +161,7 @@ def owner_value(app, kind, value):
 def release(app, values):
     for value in values:
         if isinstance(value, dict) and isinstance(value.get("upload"), str):
-            app.staging.pop(value["upload"], None)
+            discard(app, value["upload"])
 
 
 def payload(db, run, data):

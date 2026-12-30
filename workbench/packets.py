@@ -9,8 +9,18 @@ from .paths import Block, digest
 from .profile import spec_text, validate
 
 
-def decisions(t):
+def excluded_decisions(t):
     excluded = set(t.get("withdrawnDecisions", {}))
+    if t.get("handoff"):
+        # The answer may include private justification. Filter once, before projecting
+        # top-level decisions, OpenSpec restrictions or a focused user's next message.
+        excluded.update(str(r["decision"]) for r in t.get("decisionLog", [])
+                        if not r.get("withdrawn") and r["decision"] < t["handoff"]["priorDecisions"])
+    return excluded
+
+
+def decisions(t):
+    excluded = excluded_decisions(t)
     return [text for i, text in enumerate(t["decisions"]) if str(i) not in excluded]
 
 
@@ -20,7 +30,7 @@ def focus_request(t, data):
     if not span or not t.get("withoutSpec"):
         return ""
     start, stop = span
-    retired = t.get("withdrawnDecisions", {})
+    retired = excluded_decisions(t)
     messages, prior = [], []
     for index, text in enumerate(t["decisions"]):
         if str(index) not in retired:
@@ -180,7 +190,7 @@ def preview(app, t, entry):
 
     limits, _ = validate(app.home, t)
     data = select(t, node=entry)
-    rules = instructions(Path(t["root"]), entry["write"])
+    rules = instructions(Path(t["root"]), entry["write"], t.get("directories"), t.get("note"))
     if (
         not {k: digest(v) for k, v in rules.items()}.items()
         <= planning.root(t)["rules"].items()

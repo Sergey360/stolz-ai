@@ -99,7 +99,7 @@ def previous_profile(directory, expected, console):
     from workbench import scenarios
     from workbench.store import schema_level
 
-    require(VERSION == "2.9.0", "Unexpected previous version.")
+    require(VERSION == "2.10.0", "Unexpected previous version.")
     with trial.laboratory(directory, reopen=bool(expected)) as (home, job, server):
         app = server.app
         if not expected:
@@ -264,7 +264,7 @@ def exercise(file, directory, *, x11=False, previous=None):
             data.mkdir(mode=0o700)
             home = data / "profile"
             job = prior_process(previous, data, console, env)
-            print("2.9.0 profile saved. Incompatible client refused.", flush=True)
+            print("2.10.0 profile saved. Incompatible client refused.", flush=True)
         else:
             home, job = profile(root)
         marker = home / "service.json"
@@ -320,7 +320,7 @@ def exercise(file, directory, *, x11=False, previous=None):
             stop()
         if previous is not None:
             prior_process(previous, data, console, env, job)
-            print("2.9.0 reopened the original task and plan at format 10.", flush=True)
+            print("2.10.0 reopened the original task and plan at format 10.", flush=True)
         if file.suffix != ".AppImage":
             # Negative checks modify only the disposable extracted copy.
             refuse_damage(console[0], root, env)

@@ -170,6 +170,21 @@ class Scenarios(Flow):
         with self.assertRaises(Block):
             self.call("save", kind="plan", value=dict(draft, name="Bearer " + self.credential))
 
+    def test_no_idle_shutdown_between_detached_steps(self):
+        self.app.control(self.id, "cancel")
+        self.app.idle()
+        self.begin(self.form(step("a", "manual", "p"), step("b", "tool", "p", "a")))
+        for state in ("waiting", "ready"):
+            self.run_view(state)
+            self.assertFalse(self.app.active)
+            with self.assertRaises(Block):
+                self.app.shutdown_idle()
+            self.assertFalse(self.app.closing)
+            if state == "waiting":
+                self.action("provide", value="Input line")
+        self.tick("done")
+        self.app.idle()
+
     def test_detached_manual_and_tool_preserve_pause_versions_and_retry(self):
         data = self.form(step("a", "manual", "p"), step("b", "tool", "p", "a", next="ask"))
         self.begin(data)

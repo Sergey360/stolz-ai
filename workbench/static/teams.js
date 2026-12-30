@@ -8,7 +8,8 @@ import {
 const roles = ["primary", "planner", "reviewer", "delegate", "documentation"];
 const marks = { primary: "code", planner: "layers", reviewer: "check", delegate: "question", documentation: "doc" };
 const suffix = (role) => role[0].toUpperCase() + role.slice(1);
-export const roleName = (role) => l("team" + suffix(role));
+export const roleName = (role) => role.startsWith("reviewer-")
+  ? l("teamReviewer") + " " + role.slice(9) : l("team" + suffix(role));
 export const roleHelp = (role) => l("teamHelp" + suffix(role));
 const title = (s) => "<h3>" + esc(s) + "</h3>";
 const main = (action, key) => button(action, l(key), "check", "mainButton");
@@ -63,11 +64,12 @@ export function teamSettings(tabs) {
   };
 }
 
-export function selectionKit(profiles) {
+export function selectionKit(profiles, claude = null) {
   const cache = new Map(), services = state.services.connections || [];
   const profileFor = (a) => profiles.find((p) => p.id === a?.profile);
   const stale = (a) => a?.connection === "api" && profileFor(a)?.revision !== a.profileRevision;
-  const items = (primary = false) => [
+  const items = (primary = false, role = "") => [
+    ...(claude?.roles.includes(role) ? [["claude", claude.label]] : []),
     ...services.map((r) => [r.id, r.label]),
     ...(!primary ? profiles.map((r) => ["api/" + r.id, r.name + " · API"]) : []),
   ];
@@ -79,6 +81,8 @@ export function selectionKit(profiles) {
       return { ...base, connection: "api", profile: row.id, profileRevision: row.revision, label: row.name,
         recipient: row.base, model: row.model ? { id: row.model, ...(row.effort && { effort: row.effort }) } : {} };
     }
+    if (id === "claude" && claude)
+      return { ...base, model: claude.model, label: claude.label, agentProfile: claude.profile };
     const selected = cache.get(id)?.profile;
     return { ...base, label: services.find((s) => s.id === id)?.label, ...(selected && { agentProfile: selected }) };
   };
@@ -101,6 +105,8 @@ export function selectionKit(profiles) {
   }
   function controls(a, prefix, action, attrs = "") {
     if (stale(a)) return warn(l("teamMissing"));
+    if (a.connection === "claude") return claude && a.agentProfile?.program === claude.profile.program
+      ? hint([claude.profile.recipient, claude.model.id, l("spClaudeRole")].join(" · ")) : warn(l("checkFirst"));
     const id = a.model?.id || "", list = catalog(a), found = list.find((m) => m.id === id);
     const apiRole = a.connection === "api", profile = profileFor(a);
     const options = [[ "", l(apiRole ? "apiNoModel" : "native") ],
@@ -128,9 +134,9 @@ export function selectionKit(profiles) {
 }
 
 async function edit(el, snapshot, source, back) {
-  const { profiles } = await api("api-profiles");
+  const { profiles, claude } = await api("api-profiles");
   if (!live(el)) return;
-  const kit = selectionKit(profiles), choices = new Set([state.project?.root, ...Object.values(source?.projects || {})]);
+  const kit = selectionKit(profiles.filter((p)=>p.protocol !== "effects"), claude), choices = new Set([state.project?.root, ...Object.values(source?.projects || {})]);
   for (const p of Object.values(state.navigation.projects)) choices.add(p.root);
   for (const t of state.tasks.values()) choices.add(t.source || t.root);
   const roots = [...choices].filter(Boolean);
@@ -144,7 +150,7 @@ async function edit(el, snapshot, source, back) {
   let active = "primary";
   const chooser = () => {
     const a = draft.roles[active], primary = active === "primary";
-    const list = [...(primary ? [] : [["", l("teamOff")]]), ...kit.items(primary)];
+    const list = [...(primary ? [] : [["", l("teamOff")]]), ...kit.items(primary, active)];
     if (a && !list.some(([value]) => value === keyFor(a))) list.push([keyFor(a), l("teamMissing")]);
     return '<div class="teamRoleHead">' + icon(marks[active]) + title(roleName(active)) + "</div>" +
       hint(roleHelp(active)) + (primary && a.connection === "gigacode" ? hint(l("teamManaged")) : "") +

@@ -58,6 +58,9 @@ def receipt(step):
             "output",
             "model",
             "manual",
+            "reviewers",
+            "reports",
+            "conflict",
             "reason",
         )
         if k in step
@@ -79,6 +82,25 @@ def move(step, target, **fields):
     if target not in TRANSITIONS.get(step["state"], ()):
         raise Block("Недопустимый переход шага")
     step.update(state=target, at=time.time(), **fields)
+
+
+def next_review(step):
+    """A claim belongs to exactly one participant. An unclaimed optional slot can be skipped."""
+    if (step["state"] not in ("ready", "sending") or not step.get("reports")
+            or len(step["reports"]) >= len(step["panel"])):
+        raise Block("Нельзя повторить завершённую рецензию")
+    step.update(state="ready", at=time.time())
+
+
+def finish_panel(step, target, output):
+    if (target not in ("accepted", "returned") or not step.get("panel")
+            or len(step["reports"]) != len(step["panel"])
+            or step["state"] not in ("ready", "sending", "held")
+            or step["state"] == "held" and not (
+                target == "returned" and step.get("conflict") and step.get("manual"))):
+        raise Block("Решение по рецензиям недоступно")
+    step.pop("reason", None)
+    step.update(state=target, at=time.time(), output=output)
 
 
 def stop_reason(step, remaining, limit):

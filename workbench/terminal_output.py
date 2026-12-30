@@ -138,6 +138,26 @@ def human(op, data, en):
     def tr(ru, english):
         return english if en else ru
 
+    if op == "providers":
+        from datetime import datetime, timezone
+
+        from .terminal_protocol import CONNECTION_STATUS
+
+        rows = [tr("Подключения", "Connections") + f' · v{data["version"]}']
+        for item in data["entries"]:
+            code = "running" if item["running"] else "signin" if item["login"] else item["status"]
+            rows.append(item["connection"] + "  " + CONNECTION_STATUS[code][en])
+            if not item["canCheck"] and item["status"] in ("found", "configured", "pinned"):
+                rows.append("  " + CONNECTION_STATUS["blocked"][en])
+            for key, label in (("catalog", tr("Каталог", "Catalog")), ("probe", tr("Проба", "Probe"))):
+                if key in item:
+                    value = item[key]
+                    when = datetime.fromtimestamp(value["at"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+                    if "role" in value:
+                        label += " · " + value["role"]
+                    code = value.get("stale", value["code"]) if value["code"] != "unknown" else "unknown"
+                    rows.append(f"  {when}  {label}  " + CONNECTION_STATUS[code][en])
+        return "\n".join(rows)
     if op in ("list", "projects"):
         if not data["items"]:
             return tr("Список пуст.", "No matches.")

@@ -369,6 +369,132 @@ impl Desktop {
             .child(card.child(actions))
     }
 
+    fn stop_panel(&self, s: f32, cx: &Context<Self>) -> Stateful<Div> {
+        use crate::indicator::StopScreen;
+        let mut card = column()
+            .max_w(px(560. * s))
+            .w_full()
+            .gap(px(14. * s))
+            .bg(rgb(SIDE))
+            .border_1()
+            .border_color(rgb(LINE))
+            .rounded(px(14. * s))
+            .p(px(22. * s))
+            .child(
+                row().gap(px(10. * s)).child(logo(26. * s)).child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(18. * s))
+                        .child(self.word("desktopStop")),
+                ),
+            );
+        let action = |name, op| {
+            button(
+                name,
+                self.word(name),
+                json!({"op":op,"generation":self.stop_generation}),
+                s,
+                cx,
+            )
+        };
+        let mut actions = row().gap(px(8. * s)).flex_wrap().justify_end();
+        if !self.shutdown.committed() {
+            actions = actions.child(
+                action("stopKeep", "stop-cancel")
+                    .bg(rgb(ACTIVE))
+                    .text_color(rgb(MINT)),
+            );
+        }
+        let message = match &self.shutdown {
+            StopScreen::Review { busy, counts } => {
+                card = card.child(div().text_color(rgb(SUB)).child(self.word("stopScope")));
+                if *busy {
+                    card = card.child(div().text_color(rgb(AMBER)).child(self.word("stopBusy")));
+                    let mut table = column()
+                        .gap(px(6. * s))
+                        .bg(rgb(TILE))
+                        .p(px(12. * s))
+                        .rounded(px(8. * s));
+                    for (key, label) in [
+                        ("running", "stopRunning"),
+                        ("waiting", "stopWaiting"),
+                        ("scenarios", "stopScenarios"),
+                        ("initiatives", "stopInitiatives"),
+                        ("transfers", "stopTransfers"),
+                        ("messages", "stopMessages"),
+                        ("operations", "stopOperations"),
+                    ] {
+                        let amount = number(&counts[key]);
+                        if amount > 0 {
+                            table = table.child(
+                                row()
+                                    .gap(px(14. * s))
+                                    .justify_between()
+                                    .child(self.word(label))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(amount.to_string()),
+                                    ),
+                            );
+                        }
+                    }
+                    card = card.child(table).child(self.word("stopWarn"));
+                }
+                actions = actions.child(
+                    action(
+                        if *busy { "stopAnyway" } else { "desktopStop" },
+                        "stop-confirm",
+                    )
+                    .border_color(rgb(LINE))
+                    .text_color(rgb(AMBER)),
+                );
+                if *busy { "stopFormat" } else { "stopIdle" }
+            }
+            StopScreen::Draft => "stopDraft",
+            StopScreen::Stale => {
+                actions = actions.child(action("stopRefresh", "stop-open").bg(rgb(TILE)));
+                "stopStale"
+            }
+            StopScreen::Offline => "stopOffline",
+            StopScreen::Stopping => "stopPending",
+            StopScreen::Delayed | StopScreen::Unknown => {
+                if matches!(self.shutdown, StopScreen::Delayed) {
+                    actions = actions.child(
+                        action("stopCheck", "stop-check")
+                            .bg(rgb(ACTIVE))
+                            .text_color(rgb(MINT)),
+                    );
+                }
+                actions = actions.child(action("trayClose", "close-window").bg(rgb(TILE)));
+                if matches!(self.shutdown, StopScreen::Delayed) {
+                    "stopDelayed"
+                } else {
+                    "stopLost"
+                }
+            }
+            _ => "stopPreview",
+        };
+        card = card
+            .child(
+                div()
+                    .text_size(px(13. * s))
+                    .text_color(rgb(SUB))
+                    .child(self.word(message)),
+            )
+            .child(actions);
+        column()
+            .id("stop-service-panel")
+            .role(Role::Dialog)
+            .aria_label(self.word("desktopStop"))
+            .size_full()
+            .overflow_y_scroll()
+            .items_center()
+            .p(px(20. * s))
+            .child(card.flex_none())
+    }
+
     fn header(&self, w: &Window, cx: &Context<Self>) -> Div {
         let s = self.scale();
         let sidebar = self.narrow(w) || self.hide_panel;
@@ -496,7 +622,21 @@ impl Desktop {
                 .aria_label(self.word("trayOptions")),
             );
         }
-        bar = bar.child(title).child(controls);
+        let close = self.word("trayClose");
+        controls = controls.child(
+            button(
+                "close-window",
+                "×".into(),
+                json!({"op":"close-window"}),
+                s,
+                cx,
+            )
+            .text_size(px(20. * s))
+            .flex_none()
+            .aria_label(close.clone())
+            .tooltip(move |_, cx| cx.new(|_| window_render::Hint(close.clone())).into()),
+        );
+        bar = bar.child(title).child(controls.flex_none());
         bar
     }
 
@@ -545,13 +685,45 @@ impl Desktop {
             brand
         });
         if !self.offline {
+            let folders = self.word("dirBrowser");
+            panel = panel.child(
+                button(
+                    "project-folders",
+                    format!("{folders}  ↗"),
+                    json!({"op":"projects-browser"}),
+                    s,
+                    cx,
+                )
+                .aria_label(folders)
+                .justify_start(),
+            );
+            if self.task["id"].as_str().is_some_and(|id| !id.is_empty()) && !self.view.detached {
+                let members = self.word("routeMembers");
+                panel = panel.child(
+                    button(
+                        "task-browser",
+                        format!("{members}  ↗"),
+                        json!({"op":"task-browser","id":self.task["id"]}),
+                        s,
+                        cx,
+                    )
+                    .aria_label(members)
+                    .justify_start(),
+                );
+            }
             let label = self.word("desktopPipelines");
             panel = panel.child(
-                button("studio", format!("{label}  ↗"), json!({"op":"studio"}), s, cx)
-                    .aria_label(label)
-                    .bg(rgb(TILE))
-                    .text_color(rgb(MINT))
-                    .justify_start(),
+                button(
+                    "studio",
+                    format!("{label}  ↗"),
+                    json!({"op":"studio"}),
+                    s,
+                    cx,
+                )
+                .aria_label(label)
+                .bg(rgb(TILE))
+                .text_color(rgb(MINT))
+                .justify_start(),
             );
         }
         let count = number(&self.counts["pending"]).max(number(&self.counts["unread"]));
@@ -1163,6 +1335,10 @@ impl Desktop {
             "manual" => self.word("manual"),
             _ => connection.into(),
         };
+        let agent = match text(&self.task["authorModel"]) {
+            "" => agent,
+            model => format!("{agent} · {model}"),
+        };
         let status = if self.pending == "save" {
             self.word("desktopSave")
         } else if !self.draft_allowed {
@@ -1198,6 +1374,8 @@ impl Desktop {
             "desktopSending"
         } else if question {
             "answer"
+        } else if self.check_recipient {
+            "desktopCheckRecipient"
         } else {
             "send"
         });
@@ -1266,6 +1444,11 @@ impl Render for Desktop {
                         cx.stop_propagation();
                     }
                     "escape" => {
+                        if !this.shutdown.hidden() {
+                            this.do_action(&json!({"op":"stop-cancel"}), w, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
                         if this.records.is_some() {
                             this.do_action(&json!({"op":"records-back","full":true}), w, cx);
                             cx.stop_propagation();
@@ -1287,6 +1470,67 @@ impl Render for Desktop {
                     _ => {}
                 },
             ));
+        if !self.shutdown.hidden() {
+            return root.child(self.stop_panel(s, cx));
+        }
+        if self.words.is_null() {
+            // The very first connection may fail before the profile language
+            // and the labels are known. Only show actions that work locally.
+            let failed = self.offline && self.error != "desktopLoading";
+            let mut card = column()
+                .w_full()
+                .max_w(px(510.))
+                .p(px(26.))
+                .gap(px(14.))
+                .rounded(px(16.))
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(SIDE))
+                .child(
+                    row().gap(px(10.)).child(logo(32.)).child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Stolz AI"),
+                    ),
+                )
+                .child(self.word(if failed {
+                    "desktopOffline"
+                } else {
+                    "desktopLoading"
+                }));
+            let mut actions = row().flex_wrap().gap(px(6.));
+            if failed {
+                card = card.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(SUB))
+                        .child(self.word("serviceRetry")),
+                );
+                actions = actions.child(
+                    button(
+                        "restore",
+                        self.word("desktopReconnect"),
+                        json!({"op":"reconnect"}),
+                        1.,
+                        cx,
+                    )
+                    .bg(rgb(ACTIVE))
+                    .text_color(rgb(MINT)),
+                );
+            }
+            actions = actions.child(
+                button(
+                    "close-window",
+                    self.word("trayClose"),
+                    json!({"op":"close-window"}),
+                    1.,
+                    cx,
+                )
+                .bg(rgb(TILE)),
+            );
+            return root.justify_center().p(px(18.)).child(card.child(actions));
+        }
         if let Some(view) = self.records.as_ref() {
             return root.child(self.record_panel(view, s, cx));
         }
@@ -1319,6 +1563,37 @@ impl Render for Desktop {
                             cx,
                         )),
                 );
+                let mut controls = row()
+                    .flex_wrap()
+                    .gap(px(5. * s))
+                    .child(button(
+                        "close-current",
+                        self.word("trayClose"),
+                        json!({"op":"close-window"}),
+                        s,
+                        cx,
+                    ))
+                    .child(button(
+                        "exit-client",
+                        self.word("trayQuit"),
+                        json!({"op":"shell-action","key":"quit"}),
+                        s,
+                        cx,
+                    ));
+                if !self.offline {
+                    controls = controls.child(
+                        button(
+                            "stop-service",
+                            self.word("desktopStop"),
+                            json!({"op":"stop-open"}),
+                            s,
+                            cx,
+                        )
+                        .text_color(rgb(AMBER))
+                        .border_color(rgb(LINE)),
+                    );
+                }
+                options = options.child(controls.flex_none());
                 if self.view.live() {
                     let picker = self.view.destination("picker", json!({}));
                     options = options.child(
@@ -1393,8 +1668,12 @@ impl Render for Desktop {
                 }
                 #[cfg(target_os = "linux")]
                 if !panel.multiple {
-                    options = options.child(div().text_size(px(13. * s)).text_color(rgb(SUB))
-                        .child(state.label("trayNoIcon")));
+                    options = options.child(
+                        div()
+                            .text_size(px(13. * s))
+                            .text_color(rgb(SUB))
+                            .child(state.label("trayNoIcon")),
+                    );
                 }
                 #[cfg(not(target_os = "linux"))]
                 for (show, word) in [
@@ -1413,13 +1692,6 @@ impl Render for Desktop {
                         );
                     }
                 }
-                options = options.child(button(
-                    "exit-client",
-                    self.word("trayQuit"),
-                    json!({"op":"shell-action","key":"quit"}),
-                    s,
-                    cx,
-                ));
                 work = work.child(options);
             }
             if self.scale_menu {
@@ -1621,16 +1893,14 @@ impl Render for Desktop {
                 alert = alert.child(warning).child(nav);
                 work = work.child(alert);
             }
-            if self.words.is_null() && !self.offline {
-                work = work.child(div().p(px(28.)).child(self.word("desktopLoading")));
-            } else if let Some(other) = &self.view.other_draft {
+            if let Some(other) = &self.view.other_draft {
                 work = work.child(self.versions(other, s, cx));
             } else if self.task.is_null()
                 && self.view.live()
                 && matches!(text(&self.view.target["kind"]), "picker" | "project")
             {
                 work = work.child(self.pick_destination(s, cx));
-            } else if !self.words.is_null() {
+            } else {
                 work = work.child(self.conversation(s, small, cx));
                 if !self.task.is_null() && self.task["preview"] != true {
                     work = work.child(

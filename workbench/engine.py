@@ -7,7 +7,12 @@ from contextlib import contextmanager
 
 from . import (
     api_steps,
+    bootstrap,
+    initiative_queue,
+    initiatives,
+    clients,
     conversation,
+    directories,
     features,
     memo,
     native,
@@ -15,12 +20,15 @@ from . import (
     preferences,
     providers,
     questions,
+    readiness,
     removal,
     research,
     resources,
     review,
     role_calls,
+    routing,
     scenarios,
+    service_shutdown,
     scope,
     stages,
     teams,
@@ -41,7 +49,7 @@ from .operations import (
 )
 from .paths import clean, digest
 from .profile import create, policy, validate
-from .runner import Block, Login, LostReply, Retry, Stop, leases
+from .runner import Block, Login, LostReply, QuotaRejected, Retry, Stop, leases
 from .store import Store
 
 TERMINAL = ("done", "cancelled")
@@ -70,9 +78,10 @@ def safe_error(exc):
 
 
 class Engine:
-    def __init__(self, home, agent=None, *, authorize=lambda: None, api_variables=None):
+    def __init__(self, home, agent=None, *, authorize=lambda: None, api_variables=None,
+                 service_lease=None):
         self.authorize = authorize
-        self.store = Store(home)
+        self.store = Store(home, service_lease=service_lease)
         self.home = self.store.home
         self.argv = agent
         self.shutdown = threading.Event()
@@ -84,18 +93,23 @@ class Engine:
         self.capacity = self.store.setting("capacity", default=1)
         self.providers = providers.Registry(self)
         self.admissions = 0
+        self.changing = set()
+        self.admission_id = 0
         self.submitting = set()
         self.closing = False
         self.catalog_lock = threading.Lock()
         self.shortcut_lock = threading.Lock()
         self.fault = ""
         self.api_steps = api_steps.Steps(self, api_variables)
+        self.readiness = readiness.Readiness(self)
+        self.bootstrap = bootstrap.Bootstrap(self)
         features.reconcile(self.store)
+        hold = self.store.setting(service_shutdown.BARRIER, default=False)
         for t in self.store.all("running"):
             if t["state"] == "running":
                 # Determine ownership against the generation that was interrupted.
                 interrupted = (t.get("turn") or {}).get("phase") == "sending"
-                follow = interrupted and turns.eligible(t)
+                follow = interrupted and not hold and turns.eligible(t)
                 api_steps.next_worker(t)
                 role_calls.interrupt(t)
                 if review.state(t) == "sending":
@@ -159,6 +173,9 @@ class Engine:
 
         resources.recover(self.store)
         scenarios.recover(self)
+        self.initiatives = initiatives.Initiatives(self)
+        if hold:
+            service_shutdown.recover(self)
 
     @property
     def busy(self):
@@ -193,34 +210,31 @@ class Engine:
         return self.providers.adapters[providers.GIGACODE.id].command()
 
     @contextmanager
-    def admission(self):
+    def admission(self, *, reading=False):
         with self.store.mutex:
             if self.closing or self.shutdown.is_set():
                 raise Block("Служба останавливается")
             self.admissions += 1
+            self.admission_id += 1
+            ticket = self.admission_id
+            if not reading:
+                self.changing.add(ticket)
         try:
             yield
         finally:
             with self.store.mutex:
                 self.admissions -= 1
+                self.changing.discard(ticket)
 
     def idle(self):
         with self.store.mutex:
-            if self.busy or self.admissions or self.catalog_lock.locked() or self.api_steps.calls:
+            if (self.busy or self.admissions or self.catalog_lock.locked()
+                    or self.api_steps.calls or self.readiness.jobs or getattr(self, "decoding", False)):
                 raise Block("Служба занята. Дождитесь окончания операции.")
+            initiative_queue.check_shutdown(self)
+            scenarios.check_shutdown(self)
             for t in self.store.all():
-                if (
-                    t["state"] not in TERMINAL
-                    or turns.uncertain(t)
-                    or t.get("inflight")
-                    or t.get("nativePending")
-                    or t.get("syncIntent")
-                    or conversation.uncertain(t)
-                    or window.uncertain(t)
-                    or t.get("question")
-                    or t.get("packageIntent")
-                    or conversation.pending(self.store, t)
-                ):
+                if service_shutdown.pending_task(self, t):
                     raise Block(
                         "Завершите или отмените задания и сверьте последствия перед остановкой."
                     )
@@ -267,22 +281,35 @@ class Engine:
                 with self.store.mutex:
                     self.submitting.remove(request)
 
-    def _submit(self, data, *, exercise=None, acknowledge=None):
+    def _submit(self, data, *, exercise=None, acknowledge=None, prepare_only=False):
         self.authorize()
         with self.store.mutex:
             selected, team = teams.prepare(self, data)
             effective = preferences.prepare(self.store, selected)
+            grants = directories.scope(self.store, effective)
+            if prepare_only and effective.get("feature") is not None:
+                raise Block("Для инициативы выберите общую папку проекта.")
         t = (
             features.prepare(self.store, effective)
             if effective.get("feature") is not None
-            else create(self.home, effective)
+            else create(self.home, effective, directories=grants)
         )
         with self.store.mutex:
             try:
                 preferences.apply(t, data, effective)
+                directories.confirm(self.store, t, effective)
+                if tool := self.store.setting("projectOpenSpec"):
+                    t["specProgram"] = tool
+                if t['connection']['id'] == 'gigacode':
+                    t['clientPin'] = clients.current_pin(self.store, 'gigacode')
                 if team:
                     t["team"] = team
                     teams.grant(self, t, "primary")
+                if "routing" in data:
+                    if ("settingsRevision" not in data or data.get("confirmRouting") is not True
+                            or exercise or prepare_only):
+                        raise Block("Подтвердите получателей и состав работы.")
+                    routing.configure(self, t, data["routing"])
                 if "settingsRevision" in data:
                     preferences.compare(
                         preferences.get(self.store), data["settingsRevision"]
@@ -294,6 +321,8 @@ class Engine:
                     t["exercise"] = exercise == "tutorial"
                 if scope.unbound(t):
                     scope.planning(t)
+                if prepare_only:
+                    return t
                 self.store.save(t, "user", t["goal"], acknowledge=acknowledge)
             except BaseException:
                 if t.get("feature"):
@@ -317,6 +346,8 @@ class Engine:
     ):
         with self.store.mutex:
             t = self.store.get(key)
+            if t.get("studioReservation"):
+                raise Block("Сначала завершите видеозаказ или сверьте его исход в сценарии.")
             record = None
             if op == "answer" and answer_token is not None:
                 if node is None or generation is None or revision is None:
@@ -341,7 +372,7 @@ class Engine:
                 raise Block("Задача изменилась в другом окне. Обновите страницу.")
             if t.get("syncIntent"):
                 raise Block("Сначала сверьте прерванную отметку OpenSpec")
-            if op in ("accept", "releaseTree", "delete", "reviewManually") and (
+            if op in ("accept", "releaseTree", "delete", "reviewManually", "reviewReturn") and (
                 conversation.pending(self.store, t)
                 or turns.uncertain(t)
                 or t.get("nativePending")
@@ -359,10 +390,10 @@ class Engine:
                 and t["state"] != "cancelled"
             ):
                 raise Block("Подтвердите каждое условие DoD активной подзадачи")
-            if op == "reviewManually":
+            if op in ("reviewManually", "reviewReturn"):
                 if revision != t["revision"] or generation is None or node is None:
                     raise Block("Укажите текущую версию и этап для ручной проверки")
-                return review.manual(self, t, expected, text)
+                return review.manual(self, t, expected, text, send_back=op == "reviewReturn")
             if op == "releaseTree":
                 if (
                     key in self.active
@@ -658,6 +689,8 @@ class Engine:
                 ):
                     raise Block("Продолжение доступно только после остановки")
                 if op == "resume" and not conversation.pending(self.store, t):
+                    if t.get("handoffWait"):
+                        raise Block("Отправьте следующее сообщение исполнителю.")
                     if (t.get("formatCorrection") or {}).get("sent"):
                         raise Block(
                             "Запрос исправления уже отправлен. Уточните задачу в чате."
@@ -807,6 +840,12 @@ class Engine:
         if op != "ask":
             conversation.yield_to_queue(self, t)
         response = inspect_action(self.home, t, a, check)
+        from . import handoff
+
+        if isinstance(response, Mutation) and handoff.repeated_write(t, a):
+            response = {"error": "Повторная полная запись отклонена. Используй finish, если задача решена. "
+                                 "Для другой правки используй точную замену replace.",
+                        "alreadySaved": a["path"]}
         name = LABELS[op] + (" · " + a["path"] if "path" in a else "")
         if isinstance(response, Mutation):
             with self.store.mutex:
@@ -898,6 +937,7 @@ class Engine:
             )
         if op in ("list", "read", "search", "status"):
             turns.phase(t, "observed", "read")
+        handoff.observe(t, a, response)
         self.save(t, "operation", t["memory"][-1])
         if t["repeat"] >= 3:
             raise Retry("Три одинаковых действия без прогресса")
@@ -905,6 +945,9 @@ class Engine:
 
     def begin(self, t):
         p, _ = validate(self.home, t)
+        clients.verify_task(self, t)
+        routing.grant_author(self, t)
+        t.pop("handoffWait", None)
         if t.get("syncIntent") or window.uncertain(t) or turns.uncertain(t):
             raise Block("Сначала сверьте незавершённое действие")
         if t["inflight"]:
@@ -931,6 +974,7 @@ class Engine:
                     t.get("sessionRevision", t["revision"]),
                     t["policy"],
                     t["route"],
+                    *([t["authorEpoch"]] if t.get("authorEpoch") else []),
                     *([t["feature"]] if t.get("feature") else []),
                     *([t["focus"]] if t.get("focus") else []),
                 ]
@@ -1086,6 +1130,8 @@ class Engine:
                 self.save(t, "control", "Готов к следующему действию")
             return value
         sandbox = self.home / "sessions" / t["id"]
+        if t.get("authorEpoch"):
+            sandbox = sandbox / t["authorEpoch"]
         if t.get("focus"):
             sandbox = sandbox / t["focus"]
         sandbox.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1207,6 +1253,8 @@ class Engine:
     def _reserve(self, t, manual=None):
         self.authorize()
         k = t["id"]
+        if not initiative_queue.may_reserve(self, t):
+            return None
         if (
             self.shutdown.is_set()
             or self.closing
@@ -1215,6 +1263,9 @@ class Engine:
             or len(self.active) >= self.limits()[0]
         ):
             self.waiting[k] = "Ожидает свободного исполнителя"
+            return None
+        if t.get("studioReservation"):
+            self.waiting[k] = "Задача ожидает результат видеозаказа или сверку."
             return None
         if self.api_steps.activity(k)["active"]:
             self.waiting[k] = "Дождитесь завершения шага API в этой задаче."
@@ -1230,6 +1281,9 @@ class Engine:
             )
             return None
         try:
+            if not initiative_queue.reserve(self, t):
+                resources.release(locks, keep=resources.retained(t))
+                return None
             t.pop("acpUnavailable", None)
             api_steps.next_worker(t)
             t.update(
@@ -1358,6 +1412,11 @@ class Engine:
         except Exception as e:
             with self.store.mutex:
                 if self.store.get(key)["generation"] == t["generation"]:
+                    if isinstance(e, QuotaRejected):
+                        from . import handoff
+
+                        if handoff.on_quota(self, t):
+                            return
                     outgoing = t.get("delivery") or {}
                     if outgoing.get("material") and outgoing.get("phase") == "prepared":
                         self.api_steps.retire(t)
@@ -1407,6 +1466,9 @@ class Engine:
                 threads = [job for job in threads if job.is_alive()]
                 try:
                     with self.store.mutex:
+                        if self.closing or self.shutdown.is_set():
+                            break
+                        self.initiatives.advance()
                         jobs = sorted(
                             self.store.all("queued"),
                             key=lambda t: t.get("lastRun", t["created"]),
@@ -1453,11 +1515,15 @@ class Engine:
 
     def close(self):
         self.shutdown.set()
+        self.readiness.close()
         with self.store.mutex:
             for _, call in self.api_steps.calls.values():
                 call.stop()
-            self.api_steps.profiles.keys.clear()
         self.wake.set()
         if self.thread:
             self.thread.join()
+        # A writer may still be copying a staged file during its final save.
+        with self.store.mutex:
+            self.api_steps.profiles.keys.clear()
+            scenarios.cleanup(self)
         self.store.close()

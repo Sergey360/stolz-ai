@@ -617,6 +617,9 @@ pub fn window_info(handle: Handle, cx: &mut AsyncApp) -> Check<Value> {
         "error":d.error,"conflict":d.conflict,"detached":d.view.detached,
         "other":d.view.other_draft,"dirty":d.dirty,"guard":d.close_guard,
         "draft":d.draft_revision,"offline":d.offline,"scale":d.settings["scale"],
+        "composing":d.editor.read(cx).composing(), "stopHidden":d.shutdown.hidden(),
+        "reviewStop":matches!(d.shutdown, StopScreen::Review {..}),
+        "blockedStop":matches!(d.shutdown, StopScreen::Draft),
         "language":d.settings["language"],"offer":d.view.alternative.is_some()
     })).map_err(|_|"window state")
 }
@@ -687,7 +690,25 @@ pub fn window_step(handle: Handle, cx: &mut AsyncApp, op: &str, folder: &Path) -
         "sync" => handle
             .update(cx, |d, w, cx| d.show_event(None, w, cx))
             .map_err(|_| "sync"),
-        "compare" | "keep-local" | "reload" | "close-no" | "close-yes" | "open-notice"
+        "compose-mark" | "late-mark" | "compose-end" => {
+            focus(handle, cx)?;
+            handle.update(cx, |d, w, cx| {
+                if op == "late-mark" {
+                    // Input arrives after the close click but before Windows parks the view.
+                    d.do_action(&json!({"op":"close-window"}), w, cx);
+                }
+                d.editor.update(cx, |editor, cx| {
+                    if op == "compose-end" {
+                        editor.unmark_text(w, cx);
+                    } else {
+                        editor.replace_and_mark_text_in_range(None, "я", None, w, cx);
+                    }
+                });
+            }).map_err(|_| "composition")
+        }
+        "disconnect" => handle.update(cx, |d, _, cx| d.lost(cx)).map_err(|_| "disconnect"),
+        "close-window" | "stop-open" | "stop-cancel" | "stop-confirm"
+        | "compare" | "keep-local" | "reload" | "close-no" | "close-yes" | "open-notice"
         | "records-plan" | "records-back" | "send" => action(handle, cx, json!({"op":op})),
         _ if op.starts_with("select-") => {
             let key = &op[7..];

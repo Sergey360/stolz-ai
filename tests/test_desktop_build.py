@@ -3,6 +3,9 @@
 import json
 import os
 import plistlib
+import secrets
+import socket
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 import tempfile
@@ -200,6 +203,21 @@ class NativeBuild(unittest.TestCase):
             self.assertRegex(url, rf"^http://127\.0\.0\.1:{service.server_port}/_stolz/studio#[a-zA-Z0-9_-]{{43}}$")
             self.assertNotIn(service.token, url)
             self.assertNotIn(key, url)
+            with patch.object(session.webbrowser, "open_new_tab", return_value=True) as launch:
+                self.assertEqual(native.act({"op": "projects-browser"}), {"opened": True})
+            folders = launch.call_args.args[0]
+            self.assertRegex(folders, rf"^http://127\.0\.0\.1:{service.server_port}/_stolz/projects#[a-zA-Z0-9_-]{{43}}$")
+            self.assertNotIn(service.token, folders)
+            self.assertNotIn(key, folders)
+            with patch.object(session.webbrowser, "open_new_tab", return_value=True) as launch:
+                with self.assertRaises(Refused):
+                    native.act({"op": "task-browser", "id": "stale"})
+                self.assertEqual(native.act({"op": "task-browser", "id": key}), {"opened": True})
+                redirect = launch.call_args.args[0]
+                self.assertNotIn(key, redirect)
+                self.assertNotIn(service.token, redirect)
+                grant = redirect.split("#")[-1]
+                self.assertEqual(service.windows.exchange(None, "view-studio", {}, grant)["task"], key)
             self.assertEqual(native.id, key)
             self.assertEqual(native.read_draft(address)["body"], trial.DRAFT)
             with patch.object(session.webbrowser, "open_new_tab", return_value=False) as launch:
@@ -209,7 +227,13 @@ class NativeBuild(unittest.TestCase):
                 launch.assert_called_once()
             self.assertEqual(native.id, key)
 
+    def test_concurrent_recovery_of_dead_owner_without_browser(self):
+        self.open_shared(stale=True)
+
     def test_shared_runtime_opens_once_and_survives_helper_exit(self):
+        self.open_shared(stale=False)
+
+    def open_shared(self, *, stale):
         dummy = self.root / "placeholder"
         dummy.touch()
         inputs = build.sources(build.PRODUCTS["workbench"], build.ROOT)
@@ -245,8 +269,23 @@ class NativeBuild(unittest.TestCase):
             )
 
         try:
-            opened = exchange()
-            self.assertEqual(opened.returncode, 0)
+            if stale:
+                home.mkdir()
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    old_port = sock.getsockname()[1]
+                marker = home / "service.json"
+                marker.write_text(json.dumps({"port": old_port, "token": secrets.token_urlsafe(32)}))
+                marker.chmod(0o600)
+                self.assertEqual(exchange("--existing").returncode, 2)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    left, right = (pool.submit(exchange), pool.submit(exchange))
+                    opened, other = left.result(), right.result()
+                self.assertEqual(other.returncode, 0)
+                self.assertTrue(json.loads(other.stdout)["ok"])
+            else:
+                opened = exchange()
+            self.assertEqual(opened.returncode, 0, opened.stderr)
             first = json.loads(opened.stdout)
             self.assertTrue(first["ok"])
             self.assertIsNone(first["value"]["current"])

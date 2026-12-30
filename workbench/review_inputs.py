@@ -36,12 +36,47 @@ def advance_baseline(task):
         return
     files = task["reviewFiles"]
     if task["route"] == "auto":
-        # Keep last/pending/unsafe so a change between turns cannot look empty.
+        # A future change of reviewers still needs previously reviewed files, even if
+        # several intervening messages changed nothing. Retain only bounded file stamps.
+        prior = {**files.get("acceptedPaths", {}), **files["paths"]}
+        if len(prior) > MAX_FILES:
+            files["truncated"] = True
+        else:
+            files["acceptedPaths"] = prior
         files["paths"] = {}
     else:
         for record in files["paths"].values():
             record["base"] = record["version"]
         files["reviewed"] = True
+        files.pop("recheck", None)
+
+
+def reopen(task):
+    """Prior approvals cannot waive a newly required review, even after a text-only turn."""
+    if not enabled(task):
+        return []
+    files = task.setdefault("reviewFiles", {"paths": {}})
+    paths = files["paths"]
+    missing = "Недостаточно данных о ранних правках. Начните новую задачу для проверки файлов."
+    if files.get("unsafe") or files.get("pending") or files.get("truncated"):
+        raise Block(missing)
+    if task["route"] == "auto":
+        if task.get("steps") and (not files.get("last") or files["last"] != task.get("nativeVersion")):
+            raise Block(missing)
+        paths = {**files.get("acceptedPaths", {}), **paths}
+        files["paths"] = paths
+    else:
+        for label, version in task["modified"].items():
+            if paths.get(label, {}).get("version") == version:
+                continue
+            edits = [r for r in task.get("diffs", []) if r["path"] == label]
+            if not edits or edits[-1]["after"] != version or len(task["diffs"]) >= 40:
+                raise Block(missing)
+            paths[label] = dict(base=edits[0]["before"], version=version)
+        files["recheck"] = True
+    if len(paths) > MAX_FILES:
+        raise Block(missing)
+    return sorted(paths)
 
 
 def before_turn(task):
@@ -123,7 +158,8 @@ def materials(task):
         or {k: v["version"] for k, v in paths.items()} != task["modified"]
     ):
         raise Block("Не подтверждена последовательность правок для рецензии")
-    return {k: v["version"] for k, v in paths.items() if v["base"] != v["version"]}
+    return {k: v["version"] for k, v in paths.items()
+            if files.get("recheck") or v["base"] != v["version"]}
 
 
 def content_version(paths):

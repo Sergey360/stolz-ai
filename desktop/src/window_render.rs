@@ -1,7 +1,7 @@
 //! Window identification, destination picker and explicit draft choices.
 use super::*;
 
-struct Hint(String);
+pub(super) struct Hint(pub(super) String);
 
 impl Render for Hint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

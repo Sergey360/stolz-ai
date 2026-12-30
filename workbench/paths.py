@@ -228,19 +228,21 @@ def commit(path, before, text, nonce=None):
             raise Block("Не удалось подтвердить записанную версию")
 
 
-def inventory(root, prefix="", limit=500):
+def inventory(root, prefix="", limit=500, *, exclude=None):
     start = root
     if prefix:
         for name in prefix.split("/"):
             component(name)
             start = start / name
-        folder(str(start))
+        start = folder(str(start))
+    if exclude and start.is_relative_to(exclude):
+        raise Block("Для основного проекта используйте путь без имени дополнительной папки.")
     result = []
     for base, dirs, files in os.walk(start, followlinks=False):
         for d in list(dirs):
             try:
                 component(d)
-                if link((Path(base) / d).lstat()):
+                if link((Path(base) / d).lstat()) or (exclude and (Path(base) / d).resolve() == exclude):
                     dirs.remove(d)
             except (Block, OSError):
                 dirs.remove(d)
@@ -265,9 +267,71 @@ def inventory(root, prefix="", limit=500):
     return result
 
 
+RESERVED = {"openspec", "agents.md", "gigacode.md", "decision_policy.md", "skill.md"}
+
+
+def split_directory(label, rows):
+    if not isinstance(label, str):
+        raise Block("Требуется относительный путь")
+    alias, _, tail = label.partition("/")
+    if rows and re.fullmatch(r"@dir\d+", alias, re.I):
+        for row in rows:
+            if row["alias"] == alias:
+                return row, tail
+        raise Block("Эта папка не подключена к задаче.")
+    return None, label
+
+
+def directory_root(row):
+    from . import volumes
+
+    if not volumes.local_tree(Path(row["path"])):
+        raise Block("Выберите локальную папку без подключённых сетевых дисков.")
+    base = folder(row["path"])
+    if str(base) != row["path"] or identity(base) != row["identity"]:
+        raise Block("Дополнительная папка была заменена.")
+    return base
+
+
+def listing(t, prefix, limit):
+    row, tail = split_directory(prefix, t.get("directories"))
+    root = Path(t["root"])
+    if not row:
+        return inventory(root, tail, limit)
+    base = directory_root(row)
+    return [row["alias"] + "/" + s for s in inventory(base, tail, limit, exclude=root)]
+
+
+def extra_target(root, row, tail, write=False):
+    base = directory_root(row)
+    parts = relative(tail)
+    if write and (row["mode"] != "write" or any(p.casefold() in RESERVED for p in parts)):
+        raise Block("Запись в эту папку или в файл правил запрещена.")
+    parent = folder(str(base.joinpath(*parts[:-1])))
+    if not parent.is_relative_to(base) or parent.is_relative_to(root):
+        raise Block("Для основного проекта используйте обычный относительный путь.")
+    # Resolve surviving filesystem aliases (including short Windows names).
+    path = parent / parts[-1]
+    if path.resolve(strict=False) != base.joinpath(*parts):
+        raise Block("Переадресация на другой путь запрещена.")
+    return path
+
+
 def target(t, label, write=False):
+    row, tail = split_directory(label, t.get("directories"))
+    if row:
+        if write and (label not in t["write"] or t["mode"] == "analysis"):
+            raise Block("Запись за пределами выбранных файлов запрещена")
+        path = extra_target(Path(t["root"]), row, tail, write)
+        if t["note"] and path == Path(t["note"]):
+            raise Block("Для выбранной заметки используйте @note")
+        return path
     if label == "@note" and t["note"]:
         path = Path(t["note"])
+        for entry in t.get("directories", []):
+            base = Path(entry["path"])
+            if path.is_relative_to(base) and not path.is_relative_to(t["root"]):
+                extra_target(Path(t["root"]), entry, path.relative_to(base).as_posix(), write)
         if (
             write
             and path.is_relative_to(t["root"])

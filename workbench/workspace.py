@@ -6,6 +6,7 @@ from pathlib import Path
 from . import (
     VERSION,
     conversation,
+    directories,
     packets,
     planning,
     preferences,
@@ -21,9 +22,21 @@ from .profile import inspect_project, policy, project, validate
 
 
 def error_code(message):
+    from . import studio_sharing
+    if code := studio_sharing.error_code(message):
+        return code
     if message == views.UNAVAILABLE:
         return "windowTarget"
     cases = (
+        ("opinionRequired", "обязательного рецензента|Всего доступно до трёх"),
+        ("opinionDistinct", "разные подтверждённые получатели"),
+        ("opinionConflict", "рецензенты разошлись|одного участка выберите"),
+        ("routeBusy", "перед передачей|смена исполнителя недоступна"),
+        ("routeSame", "Для резерва выберите другое"),
+        ("routeQuota", "отклонён по лимиту"),
+        ("dirAuto", "В режиме «Авто» нельзя запретить запись"),
+        ("dirClient", "не подтвердил поддержку дополнительных папок|не принимает выбранный путь"),
+        ("dirRemoved", "папка отключена"),
         ("acp", "учётные данные от клиента ACP"),
         ("qwenVersion", "Установите Qwen Code CLI"),
         ("qwenEndpoint", "Проверьте адрес модели в Qwen"),
@@ -281,6 +294,10 @@ def api(app, method, data):
         return preferences.drafts(store, data)
     if method == "draft":
         return preferences.draft(store, data)
+    if method == "project-directories":
+        return directories.save(app, data)
+    if method == "task-directories":
+        return directories.apply(app, data)
     if method == "inspect":
         if "id" in data:
             from .profile import change_names
@@ -292,6 +309,7 @@ def api(app, method, data):
             return dict(root=t["root"], changes=change_names(Path(t["root"])), requireSpec=True)
         info = inspect_project(app.home, data["root"])
         info.update(preferences.describe(app.home, info["root"]))
+        info.update(directories.describe(store, info["key"]))
         return info
     if method == "message":
         return conversation.enqueue(app, data)

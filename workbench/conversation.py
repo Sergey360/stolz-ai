@@ -67,8 +67,16 @@ def enqueue(app, data, *, material=False, acknowledge=None):
             return prior
         check_target(t, data)
         from .profile import validate
+        from .routing import recipient_stamp
+
+        # A stored material has its own verified target. Ordinary replies must address
+        # the same participants the sender saw. Resolve a lost acknowledgement above.
+        if not material and data.get("recipientStamp", "") != recipient_stamp(t):
+            raise Block("В другом окне изменились исполнители. Проверьте адресата перед отправкой.")
 
         validate(app.home, t, "read")
+        if t.get("studioReservation"):
+            raise Block("Сначала завершите видеозаказ в сценарии. Сообщение можно оставить в черновике.")
         if t["state"] == "planning":
             raise Block("Сначала выберите изменение OpenSpec. Сообщение можно оставить в черновике.")
         if t.get("syncIntent"):
@@ -95,7 +103,7 @@ def enqueue(app, data, *, material=False, acknowledge=None):
             "queued",
             time.time(),
         )
-        if t["state"] in ("done", "review"):
+        if t["state"] in ("done", "review") or t.get("handoffWait"):
             t.update(
                 beforeInbox=True, previousState=t["state"], previousReason=t["reason"]
             )
@@ -258,7 +266,8 @@ def revise_candidate(t):
     from . import review_inputs, turns
 
     turns.clear(t)
-    review_inputs.advance_baseline(t)
+    if not t.pop("reviewBaselineChanged", False):
+        review_inputs.advance_baseline(t)
     t.pop("reviewStep", None)
     t.pop("formatCorrection", None)
     t.pop("verifyOnly", None)

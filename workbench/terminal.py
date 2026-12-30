@@ -35,6 +35,8 @@ def entry(argv):
             index += 2
         elif arg.startswith("--home="):
             index += 1
+        elif arg == "providers":
+            return "task", list(argv)
         elif arg in ("task", "tui"):
             return arg, [*argv[:index], *argv[index + 1 :]]
         else:
@@ -222,7 +224,9 @@ def invoke(a, location, en):
         require(client.capabilities.get("receipts") is True, "incompatible")
     else:
         require(op in client.capabilities.get("reads", []), "incompatible")
-    if op == "projects":
+    if op == "providers":
+        data = client.call(op)
+    elif op == "projects":
         data = client.listing(op)
     elif op == "list":
         data = client.listing(op, project=a.project, waiting=a.waiting)

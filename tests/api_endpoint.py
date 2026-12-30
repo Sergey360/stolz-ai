@@ -27,7 +27,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         srv = self.server
         raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        body = json.loads(raw) if raw else None
+        body = (raw if self.headers.get_content_type() == "multipart/form-data" else json.loads(raw)) if raw else None
+        srv.request_headers = dict(self.headers.items())
         srv.calls.append((self.path, body, self.headers.get("Authorization")))
         srv.entered.set()
         if srv.delay:
@@ -35,6 +36,10 @@ class Handler(BaseHTTPRequestHandler):
         if srv.disappear:
             return
         response = srv.response
+        if callable(response):
+            response = response(self.command, self.path, body, self.headers)
+            if response is False:
+                return
         if response is None:
             if self.path.endswith("/models"):
                 response = dict(data=[{"id": "example-model"}, {"id": "writer", "reasoning_efforts": ["high"]}])
@@ -44,7 +49,7 @@ class Handler(BaseHTTPRequestHandler):
                 response = completion()
         result = response if isinstance(response, bytes) else json.dumps(response).encode()
         self.send_response(srv.code)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", getattr(srv, "mime", "application/json"))
         for price in getattr(srv, "prices", []):
             self.send_header("x-litellm-response-cost", price)
         if srv.redirect:
@@ -56,7 +61,7 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-    do_POST = do_GET
+    do_POST = do_DELETE = do_GET
 
 
 @contextmanager

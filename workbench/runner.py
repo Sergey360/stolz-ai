@@ -24,6 +24,15 @@ class LostReply(Retry):
     """The transport stopped waiting. This is not a negative acknowledgement."""
 
 
+class QuotaRejected(Block):
+    """Typed provider refusal before an accepted managed request. Never inferred from prose."""
+
+    CODES = ("quota_exceeded", "insufficient_quota", "usage_limit_reached")
+
+    def __init__(self):
+        super().__init__("Исполнитель отклонил запрос из-за лимита.")
+
+
 class Login(Block):
     """Only explicit sign-in signals, never a generic timeout."""
 

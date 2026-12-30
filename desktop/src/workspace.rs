@@ -1,5 +1,6 @@
 use crate::{
     editor::{Edit, Editor},
+    indicator::{StopCommand, StopScreen},
     ipc::{Options, Worker},
     report,
 };
@@ -78,6 +79,8 @@ pub struct Desktop {
     conflict: bool,
     pending_activation: bool,
     close_guard: bool,
+    shutdown: StopScreen,
+    stop_generation: u64,
     panel: bool,
     hide_panel: bool,
     scale_menu: bool,
@@ -86,6 +89,7 @@ pub struct Desktop {
     deferred: Option<Intent>,
     abandon: Option<Value>,
     review_receipt: bool,
+    check_recipient: bool,
     resolving: bool,
     more_events: bool,
     link: Option<String>,
@@ -138,6 +142,8 @@ impl Desktop {
             conflict: false,
             pending_activation: false,
             close_guard: false,
+            shutdown: StopScreen::Hidden,
+            stop_generation: 0,
             panel: false,
             hide_panel: false,
             scale_menu: false,
@@ -146,6 +152,7 @@ impl Desktop {
             deferred: None,
             abandon: None,
             review_receipt: false,
+            check_recipient: false,
             resolving: false,
             more_events: false,
             link: None,
@@ -187,30 +194,8 @@ impl Desktop {
         .detach();
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |window, app| {
-            weak.update(app, |state, cx| {
-                if state.unsaved()
-                    || state.editor.read(cx).composing()
-                    || state
-                        .system
-                        .as_ref()
-                        .is_some_and(|s| s.intro && s.supported.tray && !s.multiple)
-                {
-                    state.records = None;
-                    state.quit_after = false;
-                    state.close_guard = true;
-                    state.panel = false;
-                    state.abandon = None;
-                    state.resolving = false;
-                    cx.notify();
-                    false
-                } else {
-                    if state.park(window) {
-                        return false;
-                    }
-                    true
-                }
-            })
-            .unwrap_or(true)
+            weak.update(app, |state, cx| state.should_close(window, cx))
+                .unwrap_or(true)
         });
         let handle = w.window_handle().downcast::<Self>().unwrap();
         let owner = cx.entity_id();
@@ -249,21 +234,117 @@ impl Desktop {
         instance
     }
 
-    fn park(&self, _window: &Window) -> bool {
+    pub fn protected_input(&self, cx: &Context<Self>) -> bool {
+        self.unsaved()
+            || self.editor.read(cx).composing()
+            || self.deferred.is_some()
+            || self.abandon.is_some()
+            || self.close_guard
+            || self.resolving
+            || self.view.other_draft.is_some()
+            || self.conflict
+            || matches!(
+                self.pending.as_str(),
+                "draft" | "select" | "window-go" | "compose" | "notification"
+            )
+    }
+
+    pub fn stop_screen(
+        &mut self,
+        screen: StopScreen,
+        generation: u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shutdown.hidden() && screen.hidden() {
+            return;
+        }
+        self.shutdown = screen;
+        self.stop_generation = generation;
+        self.system_menu = false;
+        self.scale_menu = false;
+        self.panel = false;
+        if !self.editor.read(cx).composing() {
+            w.focus(&self.workspace_focus, cx);
+        }
+        self.update_editor(cx);
+        cx.notify();
+    }
+
+    fn should_close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.shutdown.committed() && !self.protected_input(cx) {
+            // Exiting the view never resubmits a decision or restarts the service.
+            return true;
+        }
+        if self.unsaved() || self.editor.read(cx).composing() {
+            self.warn_before_close(false, w, cx);
+            return false;
+        }
+        !self.park(w, false)
+    }
+
+    fn warn_before_close(&mut self, exiting: bool, w: &Window, cx: &mut Context<Self>) {
+        // A draft warning must remain visible even if the user closed a stop preview.
+        if !self.shutdown.hidden() && !self.shutdown.committed() {
+            if let Some(panel) = &self.system {
+                panel.emit(crate::indicator::Action::Stop(
+                    w.window_handle().window_id(),
+                    StopCommand::Cancel,
+                    self.stop_generation,
+                ));
+            }
+            self.shutdown = StopScreen::Hidden;
+            self.update_editor(cx);
+        }
+        self.close_guard = true;
+        self.records = None;
+        self.quit_after = exiting;
+        self.panel = false;
+        self.system_menu = false;
+        self.scale_menu = false;
+        self.resolving = false;
+        self.abandon = None;
+        self.link = None;
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    pub fn allow_park(&mut self, discard: Option<u64>, w: &Window, cx: &mut Context<Self>) -> bool {
+        if discard == Some(self.autosave) && self.close_guard && !self.sending() {
+            return true;
+        }
+        if self.unsaved() || self.editor.read(cx).composing() {
+            self.warn_before_close(false, w, cx);
+            return false;
+        }
+        true
+    }
+
+    fn park(&self, _window: &Window, _discard: bool) -> bool {
         #[cfg(windows)]
         if let Some(panel) = self.system.as_ref().filter(|s| s.supported.tray) {
             return panel
                 .tx
                 .try_send(crate::indicator::Action::Park(
                     _window.window_handle().window_id(),
+                    _discard.then_some(self.autosave),
                 ))
                 .is_ok();
         }
         false
     }
 
-    pub fn attach(&mut self, panel: crate::indicator::Panel, intent: Option<Value>) {
+    pub fn attach(
+        &mut self,
+        panel: crate::indicator::Panel,
+        intent: Option<Value>,
+        connecting: bool,
+    ) {
         self.system = Some(panel);
+        if connecting {
+            self.offline = true;
+            self.error = "desktopLoading".into();
+        }
         match intent {
             Some(data) if data["op"] == "new-window" => {
                 self.view.initial = Some(data["target"].clone());
@@ -280,7 +361,6 @@ impl Desktop {
         let changed = self.system.as_ref().is_none_or(|s| {
             s.status != panel.status
                 || s.multiple != panel.multiple
-                || s.intro != panel.intro
                 || s.supported != panel.supported
                 || s.gap != panel.gap
                 || s.denied != panel.denied
@@ -323,12 +403,7 @@ impl Desktop {
 
     pub fn confirm_exit(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.unsaved() || self.editor.read(cx).composing() {
-            self.close_guard = true;
-            self.records = None;
-            self.quit_after = true;
-            self.panel = false;
-            self.resolving = false;
-            self.abandon = None;
+            self.warn_before_close(true, w, cx);
             w.activate_window();
             cx.notify();
             return true;
@@ -345,16 +420,25 @@ impl Desktop {
     }
 
     fn unsaved(&self) -> bool {
-        self.dirty || self.pending == "save" || self.sending()
+        self.dirty
+            || (self.conflict && self.view.typed_here)
+            || self.pending == "save"
+            || self.sending()
     }
 
     fn word(&self, key: &str) -> String {
         self.words[key]
             .as_str()
             .unwrap_or(match key {
-                "desktopOffline" => "Stolz AI · Проверьте подключение / Check the service",
+                "desktopOffline" => "Нет связи со службой / Service unavailable",
                 "desktopReconnect" => "Подключиться снова / Reconnect",
-                "desktopLoading" => "Stolz AI …",
+                "desktopLoading" => "Подключаемся… / Connecting…",
+                "trayClose" => "Закрыть окно / Close window",
+                "trayQuit" => "Выйти из Desktop / Exit Desktop",
+                "serviceRetry" => {
+                    "Проверьте, запущена ли другая версия. / Check for another running version."
+                }
+                "back" => "Вернуться / Go back",
                 _ => "—",
             })
             .to_owned()
@@ -372,7 +456,8 @@ impl Desktop {
         })
     }
     fn edits_allowed(&self) -> bool {
-        self.draft_loaded
+        self.shutdown.hidden()
+            && self.draft_loaded
             && !self.conflict
             && self.records.is_none()
             && !matches!(self.pending.as_str(), "send" | "remove-preview" | "remove")
@@ -405,11 +490,16 @@ impl Desktop {
     }
 
     fn payload(&self, op: &str) -> Value {
-        json!({"op":op,"address":self.address,"revision":self.task["revision"],"draftRevision":self.draft_revision})
+        json!({"op":op,"address":self.address,"revision":self.task["revision"],
+               "draftRevision":self.draft_revision,"recipientStamp":self.task["recipientStamp"]})
     }
 
     fn refresh(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.offline || !self.pending.is_empty() || self.records.is_some() {
+        if !self.shutdown.hidden()
+            || self.offline
+            || !self.pending.is_empty()
+            || self.records.is_some()
+        {
             return;
         }
         let force = self.pending_activation;
@@ -738,6 +828,9 @@ impl Desktop {
                 if self.events.len() > 120 {
                     self.events.drain(..self.events.len() - 120);
                 }
+                if !switched && self.task["recipientStamp"] != next["recipientStamp"] {
+                    self.check_recipient = !self.body(cx).trim().is_empty();
+                }
                 self.task = next;
                 self.address = address;
                 self.draft_allowed = v["canDraft"] == true;
@@ -749,6 +842,7 @@ impl Desktop {
                     self.view.shown = None;
                     self.dirty = false;
                     self.conflict = false;
+                    self.check_recipient = false;
                     self.review_receipt = false;
                     self.resolving = false;
                     self.abandon = None;
@@ -797,6 +891,9 @@ impl Desktop {
                         text(&self.answers[0]["text"]).to_owned()
                     }
                 };
+                self.check_recipient = n == 0
+                    && !body.trim().is_empty()
+                    && !text(&self.task["recipientStamp"]).is_empty();
                 self.review_receipt = v["unknown"] == true;
                 if self.review_receipt {
                     self.conflict = true;
@@ -895,6 +992,8 @@ impl Desktop {
         if let Some(answer) = self.answers.get_mut(self.part) {
             answer["text"] = json!(self.editor.read(cx).value);
         }
+        // Invalidate queued discard decisions even for local-only drafts and IME input.
+        self.autosave += 1;
         self.view.typed_here = true;
         let changed = !self.dirty;
         self.dirty = true;
@@ -964,6 +1063,12 @@ impl Desktop {
             return;
         }
         let body = self.body(cx);
+        if self.check_recipient && self.answers.is_empty() {
+            self.check_recipient = false;
+            self.error = "desktopRecipientChanged".into();
+            cx.notify();
+            return;
+        }
         if self
             .answers
             .iter()
@@ -1020,9 +1125,58 @@ impl Desktop {
         }
     }
 
+    pub fn connection_failed(&mut self, cx: &mut Context<Self>) {
+        if self.offline && !self.conflict {
+            self.error = "desktopOffline".into();
+        }
+        cx.notify();
+    }
+
+    pub fn connected(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.pending.is_empty() || !self.offline {
+            return;
+        }
+        self.worker = self.worker.renewed(self.options.clone());
+        if self.view.live() {
+            self.view.initial = Some(self.view.target.clone());
+        }
+        self.offline = false;
+        self.pending_activation = true;
+        if !self.conflict {
+            self.error.clear()
+        }
+        self.refresh(w, cx);
+        cx.notify();
+    }
+
     fn do_action(&mut self, action: &Value, w: &mut Window, cx: &mut Context<Self>) {
         let op = text(&action["op"]);
-        if self.window_action(action, w, cx) {
+        if op == "close-window" {
+            if self.should_close(w, cx) {
+                w.remove_window();
+            }
+            return;
+        }
+        let stop_command = match op {
+            "stop-open" if !self.offline || !self.shutdown.hidden() => Some(StopCommand::Open),
+            "stop-cancel" => Some(StopCommand::Cancel),
+            "stop-confirm" => Some(StopCommand::Confirm),
+            "stop-check" => Some(StopCommand::Check),
+            _ => None,
+        };
+        if let Some(command) = stop_command {
+            if let Some(panel) = &self.system {
+                panel.emit(crate::indicator::Action::Stop(
+                    w.window_handle().window_id(),
+                    command,
+                    action["generation"]
+                        .as_u64()
+                        .unwrap_or(self.stop_generation),
+                ));
+            }
+            return;
+        }
+        if !self.shutdown.hidden() || self.window_action(action, w, cx) {
             return;
         }
         if self.records.is_some() {
@@ -1097,6 +1251,8 @@ impl Desktop {
             "select"
                 | "window-go"
                 | "studio"
+                | "projects-browser"
+                | "task-browser"
                 | "project-items"
                 | "remove-preview"
                 | "records-plan"
@@ -1181,13 +1337,13 @@ impl Desktop {
                 self.quit_after = false
             }
             "close-yes" => {
-                if !self.sending() {
+                if self.close_guard && !self.sending() {
                     if self.quit_after
                         && let Some(panel) = &self.system
                     {
                         panel.emit(crate::indicator::Action::Exit);
                     }
-                    if self.quit_after || !self.park(w) {
+                    if self.quit_after || !self.park(w, true) {
                         w.remove_window();
                     }
                 }
@@ -1254,20 +1410,17 @@ impl Desktop {
             }
             "latest" => self.event_page = None,
             "reconnect" => {
-                if self.pending.is_empty() {
+                if self.pending.is_empty() && self.offline {
                     if let Some(panel) = &self.system {
-                        panel.emit(crate::indicator::Action::Reconnect);
+                        if !self.conflict {
+                            self.error = "desktopLoading".into();
+                        }
+                        panel.emit(crate::indicator::Action::Reconnect(
+                            w.window_handle().window_id(),
+                        ));
+                    } else {
+                        self.connected(w, cx);
                     }
-                    self.worker = self.worker.renewed(self.options.clone());
-                    if self.view.live() {
-                        self.view.initial = Some(self.view.target.clone());
-                    }
-                    self.offline = false;
-                    self.pending_activation = true;
-                    if !self.conflict {
-                        self.error.clear()
-                    }
-                    self.refresh(w, cx);
                 }
             }
             "reload" => {
@@ -1288,7 +1441,8 @@ impl Desktop {
                 self.system_menu = false;
             }
             "dismiss" => self.error.clear(),
-            "studio" => self.request(json!({"op":"studio"}), w, cx),
+            "studio" | "projects-browser" => self.request(json!({"op":op}), w, cx),
+            "task-browser" => self.request(action.clone(), w, cx),
             "settings" => {
                 self.scale_menu = false;
                 let mut data = action.clone();

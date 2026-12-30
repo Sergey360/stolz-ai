@@ -3,6 +3,7 @@
 import json
 import os
 import secrets
+import socket
 import tempfile
 import threading
 import unittest
@@ -50,6 +51,69 @@ class Channel(unittest.TestCase):
     def register(self, path, port):
         path.write_text(json.dumps({"port": port, "token": self.srv.token}), "utf-8")
         os.chmod(path, 0o600)
+
+    def test_start_rejects_bad_owner_and_non_refusal(self):
+        from desktop.session import connect
+
+        with patch("desktop.session.subprocess.Popen") as start:
+            original = connect(self.home, start=True)
+            self.assertEqual(original.owner, (self.srv.server_port, self.srv.token))
+            with patch.object(link.Local, "call", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+                connect(self.home, start=True)
+            self.srv.token = secrets.token_urlsafe(32)
+            with self.assertRaises(link.Offline):
+                connect(self.home, start=True)
+            start.assert_not_called()
+
+    def test_busy_or_replaced_registration_stays_intact(self):
+        from workbench.service_owner import check_previous, launch, publish, stamp
+
+        old = stamp(self.marker)
+        with self.assertRaises(link.Offline):
+            check_previous(self.home, old)
+        # A stopped port alone must not authorize recovery through another owner's lease.
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        self.marker.unlink()
+        self.register(self.marker, port)
+        expected = stamp(self.marker)
+        with self.assertRaises(link.Offline):
+            check_previous(self.home, old)
+        launch(self.home, None, {}, window=True, expected=expected, no_browser=True)
+        self.assertEqual(link.registration(self.home)[0], port)
+        with self.assertRaises(link.Offline):
+            publish(self.marker, old, {"port": self.srv.server_port})
+        self.assertEqual(link.registration(self.home)[0], port)
+        os.link(self.marker, self.home / "extra")
+        with self.assertRaises(link.Offline):
+            stamp(self.marker)
+
+    def test_changed_registration_with_identical_file_metadata(self):
+        from workbench.service_owner import check_previous, publish, stamp
+
+        self.register(self.marker, 33440)
+        metadata = self.marker.lstat()
+        previous = stamp(self.marker)
+        original = Path.lstat
+
+        def same_metadata(path, *args, **kwargs):
+            return metadata if path == self.marker else original(path, *args, **kwargs)
+
+        with patch.object(Path, "lstat", same_metadata), patch(
+            "workbench.service_owner.socket.create_connection",
+            side_effect=AssertionError("must not probe a replacement owner"),
+        ):
+            self.assertEqual(stamp(self.marker), previous)
+            for port, token in ((33441, self.srv.token), (33440, secrets.token_urlsafe(32))):
+                with self.subTest(port=port):
+                    self.marker.write_text(json.dumps(dict(port=port, token=token)), "utf-8")
+                    self.assertNotEqual(stamp(self.marker), previous)
+                    with self.assertRaises(link.Offline):
+                        check_previous(self.home, previous)
+                    with self.assertRaises(link.Offline):
+                        publish(self.marker, previous, dict(port=33442, token=self.srv.token))
+                    self.assertEqual(link.registration(self.home), (port, token))
 
     def test_browser_and_native_clients(self):
         from workbench.__main__ import request

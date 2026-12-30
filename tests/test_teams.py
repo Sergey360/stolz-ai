@@ -291,6 +291,23 @@ class TeamCase(ReviewCase):
         self.assertNotIn("teamNotes", self.get())
         self.assertEqual(self.get()["roleAttempts"][-1]["state"], "unknown")
 
+    def test_lost_planner_charge_can_be_checked_without_replay(self):
+        api = self.app.api_steps.handle
+        row = api("api-save", dict(profile=self.profile["id"], revision=1, name="Model service",
+                                   protocol="chat", model="example-model", auth="none", base=self.srv.base,
+                                   roots=[str(self.src)], efforts=["high"], billing=dict(group="roles", daily=1)))
+        self.api.update(profileRevision=row["revision"])
+        self.submit(self.save(roles=dict(primary=self.giga, planner=self.api)))
+        self.srv.disappear = True
+        task = self.drive("blocked")
+        self.assertEqual(task["teamPlan"]["state"], "unknown")
+        receipt, = api("api-profiles", {})["reviews"]
+        self.assertEqual(receipt["kind"], "role")
+        api("api-review-charge", dict(receipt=receipt["receipt"], reviewed=True))
+        self.assertEqual(api("api-profiles", {})["profiles"][0]["balance"]["spent"], 1)
+        self.assertEqual(self.get()["teamPlan"]["state"], "unknown")
+        self.assertEqual(len(self.srv.calls), 1)
+
     def test_planner_unknown_is_not_replayed(self):
         self.submit(self.save(roles=dict(primary=self.giga, planner=self.api)))
         self.srv.response = dict(completion("A plan"), model="other")

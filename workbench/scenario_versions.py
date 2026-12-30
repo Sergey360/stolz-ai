@@ -3,6 +3,7 @@
 import time
 
 from . import scenario_calls as calls, scenario_store as repo, studio_files
+from . import studio_actions as ops
 from .paths import Block
 
 CHOOSE = "У этой версии другие исходные материалы. Сначала выберите совместимые версии входов."
@@ -43,6 +44,15 @@ def access(app, run, data):
     if run["state"] == "intent":
         run["attempts"][-1].update(state="unsent", finished=time.time())
         repo.advance(run, hold=True)
+    elif run["state"] in ("remote", "polling", "remotePaused"):
+        from . import studio_remote
+        attempt = run["attempts"][-1]
+        if not allowed and ref in lineage(run, attempt["uses"].values()):
+            attempt["superseded"] = attempt["remote"]["stop"] = True
+            if run["state"] == "polling":
+                run["pause"] = True
+            else:
+                studio_remote.uncertain(run, studio_remote.STOPPED)
     elif run["state"] in ("sending", "author"):
         run["pause"] = True
         item = run["attempts"][-1]
@@ -60,7 +70,9 @@ def choose(app, run, data, additions):
     if not row:
         row = repo.current(run, ident)
     previous = run["selected"].get(ident)
-    if (state in ("unknown", "author", "stopped") or not previous and ident != run["step"]
+    if (state in ("unknown", "author", "stopped", "remote", "polling", "remotePaused")
+            or state == "sending" and run["attempts"][-1].get("remote")
+            or not previous and ident != run["step"]
             or row["id"] != ident):
         raise Block(repo.CHANGED)
     task, limits = calls.live(app, run)
@@ -79,6 +91,7 @@ def choose(app, run, data, additions):
         if previous:
             calls.sources(app, run, {ident: previous}, task, limits)
         value = studio_files.owner_value(app, row["type"], data["value"])
+        ops.output_check(row, value)
         pair = repo.attach(run, ident, value, uses, "owner")
         additions.append(pair)
         ref = pair[0]

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import providers
 from .paths import Block, clean, digest
-from .runner import Child, Login, Retry, Stop
+from .runner import Child, Login, QuotaRejected, Retry, Stop
 
 INCOMPATIBLE = "CLI не подтвердил режим без встроенных инструментов. Проверьте версию."
 CHANGED = "Изменился получатель или профиль CLI. Проверьте подключение в настройках."
@@ -52,6 +52,20 @@ def choice(rows, selected):
 
 def encode(frame):
     return (json.dumps({"jsonrpc": "2.0", **frame}, ensure_ascii=False) + "\n").encode()
+
+
+def quota_refusal(frame):
+    """A rejected request is different from a failed, already started turn."""
+    error = frame.get("error")
+    if (set(frame) - {"id", "jsonrpc", "error"} or not isinstance(error, dict)
+            or set(error) - {"code", "message", "data"} or type(error.get("code")) is not int
+            or not isinstance(error.get("message"), str)):
+        return False
+    data = error.get("data")
+    return (isinstance(data, dict) and (
+        set(data) == {"code"} and data["code"] in QuotaRejected.CODES
+        or data == {"codexErrorInfo": "usageLimitExceeded"}
+    ))
 
 
 class Client:
@@ -133,9 +147,11 @@ class Client:
 
     def rpc(self, method, params, before=None):
         self.send(method, params, before)
+        unopened = method in ("turn/start", "session/prompt")
         while True:
             frame = self.read()
             if "id" not in frame:
+                unopened = False
                 if "result" in frame or "error" in frame:
                     raise Block(PROTOCOL)
                 self.notification(frame.get("method"), frame.get("params", {}))
@@ -145,6 +161,8 @@ class Client:
             if "error" in frame:
                 if "result" in frame:
                     raise Block(PROTOCOL)
+                if unopened and quota_refusal(frame):
+                    raise QuotaRejected()
                 self.error(frame["error"])
                 raise Block(PROTOCOL)
             if not isinstance(frame.get("result"), dict):

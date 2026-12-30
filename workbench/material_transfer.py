@@ -3,15 +3,18 @@
 import base64
 
 from . import materials as mat, scenario_store as repo, studio_files
+from . import studio_actions as ops
 from .paths import Block
 
 
 def check(row, assignment, inputs):
+    ops.input_check(row, inputs)
     if row["mode"] == "manual" or row.get("tool") == "bundle":
         return
     total = 0
     for meta in inputs:
-        mat.compatible(meta, row["mode"], row["type"], assignment.get("features", []))
+        if row.get("operation") not in ops.NEW:
+            mat.compatible(meta, row["mode"], row["type"], assignment.get("features", []))
         if meta["type"] in mat.BINARY:
             total += meta["size"]
     if total > mat.MAX_OUTBOUND:

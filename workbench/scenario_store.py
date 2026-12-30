@@ -4,13 +4,15 @@ import json
 import time
 import uuid
 
-from . import blueprints as bp
-from . import materials as mat
+from . import blueprints as bp, resources
+from . import materials as mat, provider_budget, studio_actions as ops, studio_media
+from . import studio_origins as origins
 from .paths import Block
 from .store import compact, require_version
 
 VERSION = 10
 END = ("done", "stopped")
+PENDING = ("sending", "unknown", "remote", "polling", "remotePaused")
 CHANGED = "Запуск изменился в другом окне. Обновите его перед действием."
 UNCLEAR = "У шага нет подтверждённого ответа. Сверьте результат у получателя."
 
@@ -29,6 +31,15 @@ def initialize(db):
           run TEXT REFERENCES scenario_runs(id) ON DELETE CASCADE, ref TEXT, payload BLOB,
           PRIMARY KEY(run, ref));
     """)
+    ops.initialize(db)
+    origins.initialize(db)
+
+
+def version(value):
+    if any(v.get("connection") == "claude" for v in value.get("members", {}).values()):
+        return ops.VERSION
+    rows = value.get("inputs", []) + value.get("steps", [])
+    return ops.VERSION if any(r.get("operation") or r["type"] in ops.MEDIA for r in rows) else VERSION
 
 
 def safe(app, data):
@@ -50,7 +61,10 @@ def record(db, ref, *, latest=False):
                      (ref["id"],) if latest else (ref["id"], ref["revision"])).fetchone()
     if not row or latest and row[0] != ref.get("revision"):
         raise Block(bp.STALE)
-    return dict(id=ref["id"], revision=row[0], kind=row[1], value=json.loads(row[2]))
+    result = dict(id=ref["id"], revision=row[0], kind=row[1], value=json.loads(row[2]))
+    if info := origins.lookup(db, result).get("shared"):
+        result["shared"] = info
+    return result
 
 
 def save_library(app, data):
@@ -59,22 +73,27 @@ def save_library(app, data):
     value = (bp.blueprint if kind == "plan" else bp.bindings)(data["value"])
     safe(app, value)
     rid = uuid.uuid4().hex
-    revision = 1
+    revision, old = 1, None
     if data.get("id"):
         old = record(db, data, latest=True)
         if old["kind"] != kind:
             raise Block(bp.STALE)
-        if value == old["value"]:
-            return old
         rid, revision = old["id"], old["revision"] + 1
     elif len(library(db)) >= 256:
         raise Block("Освободите место в библиотеке сценариев.")
+    context = origins.context_for_save(app, data, value, old) if kind == "plan" else {}
+    if old and value == old["value"] and context == origins.lookup(db, old):
+        return old
     with db:
         db.execute("INSERT INTO scenario_library VALUES(?,?,?,?,?,?)",
                    (rid, revision, kind, value["name"], time.time(), compact(value)))
-        require_version(db, VERSION)
+        origins.store(db, rid, revision, context)
+        require_version(db, version(value))
     app.store.notify()
-    return dict(id=rid, revision=revision, kind=kind, value=value)
+    result = dict(id=rid, revision=revision, kind=kind, value=value)
+    if "shared" in context:
+        result["shared"] = context["shared"]
+    return result
 
 
 def drop(app, data):
@@ -151,14 +170,27 @@ def describe(run, *, compact_view=False):
     result = {k: run[k] for k in ("id", "rev", "task", "changed", "state", "step", "reason",
                                    "selected", "pendingApproval", "calls", "limit", "pause", "planRef", "bindingsRef")}
     result["name"] = run["plan"]["name"]
+    if run.get("trial"):
+        result["trial"] = True
     if not compact_view:
+        if "share" in run:
+            result["shared"] = run["share"]["origin"]
+            result["reviewed"] = run["share"]["approved"]
+        attempts = []
+        for attempt in run["attempts"]:
+            current = dict(attempt, assignment=dict(attempt["assignment"]))
+            current["assignment"].pop("authRef", None)
+            attempts.append(current)
         result.update(plan=run["plan"], bindings=run["bindings"], materials=run["materials"],
-                      recipients=run["recipients"], attempts=run["attempts"], feedback=run["feedback"],
+                      recipients=run["recipients"], attempts=attempts, feedback=run["feedback"],
                       changes=run.get("changes", []))
     return result
 
 
 def write(db, run, additions=()):
+    if run["state"] not in PENDING:
+        run.pop("mediaHold", None)
+    provider_budget.checkpoint(db, run)
     rev = run["rev"]
     run["rev"] = rev + 1
     run["changed"] = time.time()
@@ -171,16 +203,30 @@ def write(db, run, additions=()):
             raise Block(CHANGED)
     else:
         db.execute("INSERT INTO scenario_runs VALUES(?,?,?,?,?,?,?)", data)
-    db.executemany("INSERT INTO scenario_materials VALUES(?,?,?)",
-                   ((run["id"], ref, payload) for ref, payload in additions))
-    require_version(db, VERSION)
+    for ref, payload in additions:
+        studio_media.write(db, run["id"], ref, payload)
+    require_version(db, max(version(run["plan"]), version(run["bindings"])))
 
 
 def save(app, run, additions=(), mutation=None):
+    if additions and any(isinstance(v, studio_media.Spool) for _, v in additions):
+        # A single staged version may be referenced twice in one transaction. Count both copies.
+        moving = {v for _, v in additions if isinstance(v, studio_media.Spool)}
+        studio_media.quota(app, sum(len(v) for _, v in additions), exclude=run["id"], moving=moving)
+    task = None
+    if run["task"] and run["state"] not in PENDING and run.pop("heldTree", False):
+        task = app.store.get(run["task"])
+        if task.get("studioReservation") != run["id"]:
+            raise Block(CHANGED)
+        del task["studioReservation"]
     with app.store.db as db:
         write(db, run, additions)
         if mutation:
             mutation(db)
+        if task:
+            app.store.write_task(task)
+    if task:
+        resources.release_owner(app.home, task)
     app.store.notify(run["task"])
     app.wake.set()
 
@@ -246,6 +292,7 @@ def accept(run, row, attempt, payload, actual=None):
     value = payload if isinstance(payload, mat.Value) else mat.generated(row["type"], payload)
     if value.meta["type"] != row["type"]:
         raise Block(mat.OUTPUT)
+    ops.output_check(row, value)
     addition = attach(run, row["id"], value, attempt["uses"], attempt["id"])
     attempt.update(state="received", result=addition[0], actual=actual or {}, finished=time.time())
     run["feedback"].pop(row["id"], None)

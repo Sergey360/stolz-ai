@@ -11,7 +11,7 @@ import {
   hint, icon, state, warn,
 } from "./widgets.js";
 
-const running = (s) => ["ready", "author", "intent", "sending"].includes(s);
+const running = (s) => ["ready", "author", "intent", "sending", "remote", "polling"].includes(s);
 const final = (s) => ["done", "stopped"].includes(s);
 const compact = (value) => "<pre class=\"stOutput\">" + esc(value) + "</pre>";
 
@@ -44,13 +44,24 @@ export function watchRun(initial, tools) {
       supplied : document.getElementById(id)?.value;
 
   async function loadValue(ref, target) {
-    if (target?.tagName === "IMG") {
+    if (["IMG", "AUDIO", "VIDEO"].includes(target?.tagName)) {
       if (!previews.has(ref)) previews.set(ref,fileBlob(run,ref,open).then((blob) => URL.createObjectURL(blob)));
       const url = await previews.get(ref);
       if (open() && target.isConnected && target.dataset.value === ref) {
-        target.src = url;
-        await target.decode();
-        target.dataset.ready = "true";
+        if (target.tagName === "IMG") {
+          target.src = url;
+          await target.decode();
+          target.dataset.ready = "true";
+        } else {
+          const unsupported = () => {
+            target.hidden = true;
+            if (target.nextElementSibling) target.nextElementSibling.hidden = false;
+          };
+          target.onerror = unsupported;
+          target.onloadedmetadata = () => { target.dataset.ready = "true"; };
+          if (!target.canPlayType(run.materials[ref].mime)) unsupported();
+          else target.src = url;
+        }
       }
       return;
     }
@@ -138,6 +149,20 @@ export function watchRun(initial, tools) {
       u.usd !== undefined ? tr("ReportedCost")+" · "+u.usd+" USD" : tr("CostUnknown")];
     return hint(details.filter(Boolean).join(" · "));
   }
+  function remoteInfo(job) {
+    if (!job) return "";
+    const status = (v) => l("spJob_"+v);
+    return `<section class="spRemote">
+      <strong>${esc(l("spRemoteOrder"))}${job.jobId ? " · "+esc(job.jobId) : ""}</strong>
+      ${job.upload !== "none" ? datum(l("spUploaded"),status(job.upload)+(job.fileId ? " · "+job.fileId : "")) : ""}
+      ${job.deletion !== "none" ? datum(l("spDelete"),status(job.deletion)) : ""}
+      ${datum(l("spGeneration"),status(job.generation))}
+      ${job.cancel !== "none" ? datum(l("spCancel"),status(job.cancel)) : ""}
+      ${job.retrieval !== "none" ? datum(l("spRetrieval"),status(job.retrieval)) : ""}
+      ${datum(l("spExternal"),l(job.expense === "held" ? "spHeld" : "spUsed"))}
+      ${job.expense === "held" ? hint(l("spDeadline")+" "+date(job.until,true)) : ""}
+    </section>`;
+  }
   function attemptLog(row) {
     const entries = run.attempts.filter((a) => a.step === row.id);
     return entries.length ? `<details class="stLog"><summary>${esc(tr("Attempts"))} · ${number(entries.length)}</summary>
@@ -147,7 +172,7 @@ export function watchRun(initial, tools) {
         ${hint(dest(a.assignment) || tr(a.mode))}
         ${["agent","api","author"].includes(a.mode) ? hint(a.actual?.id ?
           tr("Actual")+" · "+dest(a.actual) : tr("NoReport")) : ""}
-        ${spending(a)}
+        ${spending(a)}${remoteInfo(a.remote)}
         ${a.chosen ? hint(tr("Chosen")+" · "+name(run.materials[a.chosen].origin)+" "+version(a.chosen)) : ""}
         ${Object.keys(a.uses).length ? hint(history().references(a.uses)) : ""}
         ${a.note ? hint(a.note) : ""}${a.resolution ? hint(a.resolution) : ""}</div>`).join("")}</details>` : "";
@@ -165,7 +190,10 @@ export function watchRun(initial, tools) {
       return title(tr(restore?"Permit":"Restrict")+" · "+version(picked)) +
         hint(tr(restore?"AllowNote":"DenyNote")) + cancel + main("stPutAccess","Apply");
     }
-    if (detail === "stop") return warn(tr("StopInfo")) + btn("stCancelDetail","Back") +
+    const attempt = run.attempts.at(-1), job = attempt?.step === run.step ? attempt.remote : null;
+    if (detail === "cancelRemote") return warn(l("spCancelHint")) + cancel +
+      button("spConfirmCancel", l("spCancelRequest"), "pause", "danger");
+    if (detail === "stop") return warn(job ? l("spLocalHint") : tr("StopInfo")) + btn("stCancelDetail","Back") +
       button("stEnd",tr("Stop"),"pause","danger");
     if (detail === "back") return hint(tr("ReturnHelp")) + field(tr("Why"), area("stNote","",tr("Do"),3)) +
       `<div class="row wrap">${btn("stCancelDetail","Back")}${main("stReturnNow","RequestChange","back")}</div>`;
@@ -174,13 +202,30 @@ export function watchRun(initial, tools) {
     if (detail === "choice") return title(dest(selected.recipient)) + hint(address(selected.recipient)) +
       hint(tr("OnlyHere")) + btn("stCancelDetail","Back") + main("stApplyChoice","Apply");
     const active = row.id === run.step;
-    let contents = "";
+    let contents = active ? remoteInfo(job) : "";
+    if (active && job && ["remote","polling","remotePaused","sending"].includes(run.state)) {
+      if (run.reason) contents += warn(language() === "ru" ? run.reason : l("spResumeHint"));
+      if (job.stop) return contents + hint(l("spStopping"));
+      if (run.state === "remotePaused") contents += hint(l("spResumeHint")) +
+        button("spContinue",l(job.stage === "order" ? "spSubmitAfterUpload" : "spContinueOrder"),"play","mainButton");
+      if (["remote","remotePaused"].includes(run.state) && job.jobId &&
+          job.stage === "status" && attempt.assignment.videoCancel)
+        contents += button("spCancelRemote",l("spCancelRequest"),"pause","subButton");
+      return contents + button("stStop",l("spStopLocal"),"pause","subButton");
+    }
     if (active && run.reason) contents += warn(language() === "ru" ? run.reason : tr(run.state === "unknown" ? "NoRetry" : "Errors"));
     if (active && run.state === "unknown") {
-      const ask = row.mode === "author" || run.attempts.at(-1)?.superseded;
+      const ask = run.trial || job?.stop || row.mode === "author" || run.attempts.at(-1)?.superseded;
       return contents + hint(ask ? tr("NoRetry") : tr("ResolveHint")) +
         field(tr("Resolution"),area("stResolution")) + (!ask ? entry("stRecovered",tr("Recovered"),row.type,supplied) : "") +
         box("stChecked",tr("Resolved")) + main("stResolve","Resolve");
+    }
+    if (run.trial) {
+      if (!active) return contents;
+      if (run.state === "approval") return contents + hint(l("spVerifySample")) +
+        button("stApprove",l("spAcceptSample"),"check","mainButton");
+      if (run.state === "paused" && !run.calls) return contents + main("stResume","Continue","play");
+      return contents + (run.state === "blocked" ? hint(l("spVerifyAgain")) : "");
     }
     if (active && run.state === "waiting") {
       contents += entry("stSupply",tr("Output")+" · "+typeName(row.type),row.type,supplied,6) + main("stProvide","Provide");
@@ -223,7 +268,7 @@ export function watchRun(initial, tools) {
       ${focus !== run.step && run.step && !running(run.state) ? btn("stCurrent","Proceed","go") : ""}
       ${running(run.state) && !run.pause ? btn("stPause","Pause","pause") : ""}
       ${["ready","paused","approval","waiting","blocked"].includes(run.state) ? btn("stStop","Stop") : ""}
-      ${final(run.state) ? main("stAgain","EditRun","compose") : ""}</div>
+      ${final(run.state) && !run.trial ? main("stAgain","EditRun","compose") : ""}</div>
       <div id="stChangedRun" class="stChanged" ${stale?"":"hidden"}>${esc(tr("RefreshRun"))}
         ${btn("stRefreshRun","Refresh","restore")}</div>
       <div class="stLayout${map.active?" stMapped":""}">${outline()}${inspector()}</div>`);
@@ -276,6 +321,7 @@ export function watchRun(initial, tools) {
     compare = el.dataset.id === compare ? "" : el.dataset.id;
     draw();
     $(".stCompare")?.scrollIntoView({block:"nearest"});
+    ($(".stCompare [data-act=stSelectVersion]") || $(".stVersionList button"))?.focus({preventScroll:true});
   };
   const ask = (mode,el) => {
     detail = mode;
@@ -296,6 +342,9 @@ export function watchRun(initial, tools) {
   actions.stCurrent = () => select(run.step);
   actions.stPause = () => act("pause");
   actions.stStop = () => { detail = "stop"; draw(); };
+  actions.spCancelRemote = () => { detail = "cancelRemote"; draw(); };
+  actions.spConfirmCancel = () => act("cancelRemote",{confirmed:true});
+  actions.spContinue = () => act("continueRemote",{confirmed:true});
   actions.stEnd = () => act("stop",{confirmed:true});
   actions.stCancelDetail = () => { if (stale) return actions.stRefreshRun(); clearDraft(); draw(); };
   actions.stResume = () => act("resume");

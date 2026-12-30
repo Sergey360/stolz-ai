@@ -8,11 +8,11 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 
-from . import raster
+from . import raster, studio_actions, studio_media
 from .paths import Block, PRIVATE, clean
 
 TEXT_TYPES = ("text", "json", "patch", "evidence")
-BINARY = ("image", "file")
+BINARY = ("image", "file", *studio_actions.MEDIA)
 TYPES = TEXT_TYPES + BINARY
 TOOLS = {"join": "text", "outline": "text", "bundle": "file"}
 FEATURES = ("vision", "pdf", "generate")
@@ -42,7 +42,7 @@ FORMS = {
 
 @dataclass(frozen=True)
 class Value:
-    data: bytes
+    data: bytes | studio_media.Spool
     meta: dict
 
 
@@ -96,6 +96,9 @@ def written(kind, content):
 
 
 def binary(kind, name, data):
+    if kind in studio_actions.MEDIA:
+        name = filename(name)
+        return Value(data, dict(name=name, type=kind, **studio_media.inspect(kind, name, data)))
     if not 0 < len(data) <= MAX_FILE:
         raise Block(LIMIT)
     name = filename(name)
@@ -152,7 +155,7 @@ def bundle(parts):
             kind = meta["type"]
             name = meta.get("name") or f"material.{EXT[kind]}"
             if PureWindowsPath(name).suffix.lower() not in UTF8 | set(PICTURE) | {
-                    ".pdf", ".docx", ".pptx", ".xlsx", ".zip", ".odt", ".ods", ".odp", ".bin"}:
+                    ".pdf", ".docx", ".pptx", ".xlsx", ".zip", ".odt", ".ods", ".odp", ".bin", ".mp4", ".wav"}:
                 name += ".bin"
             key = f"{i:02d}-{filename(name)}"
             target.writestr(zipfile.ZipInfo(key), data)
@@ -163,6 +166,9 @@ def bundle(parts):
 
 def format_issues(step, inputs, capabilities=None):
     """A missing capability is never inferred from an address, model name or catalog."""
+    issues = studio_actions.issues(step, inputs)
+    if issues is not None:
+        return issues
     mode, kind = step["mode"], step["type"]
     if mode == "manual" or mode == "tool" and step["tool"] == "bundle" and kind == "file":
         return []

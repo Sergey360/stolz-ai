@@ -458,6 +458,53 @@ class Attempts(Case):
             self.send(token)
         self.assertFalse(self.srv.calls)
 
+    def test_slow_split_response_survives_receive_timeouts(self):
+        import time
+
+        from tests.api_endpoint import Handler
+
+        received = []
+
+        def split(handler):
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            received.append(handler.path)
+            body = json.dumps(completion("Late answer")).encode()
+            time.sleep(0.35)
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body[:16])
+            time.sleep(0.55)
+            handler.wfile.write(body[16:])
+
+        self.save()
+        token = self.preview()
+        with patch.object(Handler, "do_POST", split):
+            result = self.send(token)
+        self.assertEqual(result["state"], "complete")
+        self.assertIn("Late answer", str(result["response"]))
+        self.assertEqual(received, ["/v1/chat/completions"])
+
+    def test_force_stop_with_external_request_in_flight(self):
+        from tests.test_service_control import stop
+
+        self.save()
+        token = self.preview()
+        self.srv.delay = True
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.send, token)
+            try:
+                self.assertTrue(self.srv.entered.wait(5))
+                card = stop(self.app)
+                self.assertEqual(card["counts"]["transfers"], 1)
+                self.assertEqual(future.result(5)["state"], "unknown")
+            finally:
+                self.srv.release.set()
+        self.restart()
+        self.assertEqual(self.send(token)["state"], "unknown")
+        self.assertEqual(len(self.srv.calls), 1)
+
     def test_cancel_and_late_answer(self):
         self.save()
         token = self.preview()

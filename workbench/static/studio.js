@@ -5,6 +5,8 @@ import {
   hint, ib, icon, input, requestFor, select, state, uid, warn,
 } from "./widgets.js";
 import { selectionKit } from "./teams.js";
+import * as op from "./studio-actions.js";
+import * as sharing from "./studio-sharing.js";
 import { watchRun } from "./studio-run.js";
 import { bindMap, diagram, newMap, viewSwitch } from "./studio-map.js";
 import {
@@ -58,6 +60,7 @@ function display(view, heading, html, footer = "") {
   }
 }
 function ready(consumed) {
+  sharing.closeExchange();
   clearUploads(consumed);
   stopWatching?.();
   stopWatching = null;
@@ -65,13 +68,13 @@ function ready(consumed) {
 }
 async function catalogForStudio() {
   const [library, registry] = await Promise.all([api("studio-list", { offset }), api("api-profiles")]);
-  return { ...library, profiles: registry.profiles, kit: selectionKit(registry.profiles) };
+  return { ...library, profiles: registry.profiles, kit: selectionKit(registry.profiles, registry.claude) };
 }
 async function start(view, el, context = null, selected = "") {
   const epoch = ++pendingOpen;
   ready();
-  if (!root.open) display("loading", tr("Studio"), hint(tr("Loading")));
-  const data = await catalogForStudio();
+  if (!root.open || !live()) display("loading", tr("Studio"), hint(tr("Loading")));
+  const data = view === "shelf" ? await api("studio-list", { offset }) : await catalogForStudio();
   if (!live() || epoch !== pendingOpen) return;
   catalog = data;
   kit = data.kit;
@@ -106,12 +109,16 @@ actions.studioUse = (el) => {
 };
 actions.studioRun = (el) => start("run", el);
 
+function remember(list, saved) {
+  const {id,kind,revision,value} = saved;
+  list.library = [{id,kind,revision,name:value.name},...list.library.filter((i) => i.id!==id)];
+}
 function shelf(context) {
   ready();
   const plans = catalog.library.filter((i) => i.kind === "plan");
   const rows = plans.map((i) => `<div class="stBook row"><button data-act="stOpen" ${attr(i.id)}>
       ${icon("layers")}<strong class="cut">${esc(i.name)}</strong> ${label(version(i))}
-      <span class="sp"></span>${icon("go")}</button>${ib("stDrop", tr("ConfirmDelete"), "trash", attr(i.id))}</div>`).join("");
+      <span class="sp"></span>${icon("go")}</button>${sharing.shareButton(i)}${ib("stDrop", tr("ConfirmDelete"), "trash", attr(i.id))}</div>`).join("");
   const runs = catalog.runs.map((r) => `<button class="stRunRow" data-act="stInspect" ${attr(r.id)}>
       ${icon("timeline")}<span class="cut">${esc(r.name)}</span><span class="sp"></span>
       <span data-state="${r.state}" class="stState">${esc(status(r.state))}</span><time>${esc(date(r.changed))}</time></button>`).join("");
@@ -125,19 +132,34 @@ function shelf(context) {
   display("library", tr("Studio"), `<div class="stShelf">
     ${!plans.length ? intro : `<div class="row wrap"><h3>${esc(tr("Mine"))}</h3><span class="sp"></span>
         ${btn("stFileSample","PackExample","archive")}${btn("stSample","Example","play")}${main("stNew","New","plus")}</div><div class="stBookcase">${rows}</div>`}
+    ${sharing.entry()}
     ${title(tr("Runs"))}${runs || hint(tr("NoRuns"))}<div class="row wrap">
     ${offset ? btn("stNewer","Newer","back") : ""}${catalog.runs.length === 60 ? btn("stOlder","Older","go") : ""}</div></div>`);
-  actions.stNew = () => edit(blank(), context || {});
-  actions.stSample = () => edit(example(), context || {});
-  actions.stFileSample = () => edit(packSample(),{...context,map:true});
+  // A file preview must not request credentials, catalogues or probes, even on an empty profile.
+  const configure = async (el, then) => {
+    const registry = await api("api-profiles");
+    if (!live(el)) return;
+    catalog.profiles = registry.profiles;
+    kit = selectionKit(registry.profiles, registry.claude);
+    then();
+  };
+  const open = (el, saved) => configure(el, () => edit(saved.value, {
+    ...context, planRef: shr(saved), shared: saved.shared,
+  }));
+  const shelfCatalog = catalog;
+  sharing.connect({ plans, display, live, back: () => start("shelf",null,context), open,
+    register: (saved) => remember(shelfCatalog,saved) });
+  actions.stNew = (el) => configure(el, () => edit(blank(), context || {}));
+  actions.stSample = (el) => configure(el, () => edit(example(), context || {}));
+  actions.stFileSample = (el) => configure(el, () => edit(packSample(),{...context,map:true}));
   actions.stOpen = async (el) => {
     const ref = shr(plans.find((p) => p.id === el.dataset.id));
-    const { value } = await api("studio-open", ref);
-    if (live(el)) edit(value, { ...context, planRef: ref });
+    const saved = await api("studio-open", ref);
+    if (live(el)) await open(el,saved);
   };
   actions.stInspect = async (el) => {
     const run = await api("studio-run", { id: el.dataset.id });
-    if (live(el)) openRun(run);
+    if (live(el)) await configure(el, () => openRun(run));
   };
   actions.stDrop = (el) => removeEntry(plans.find((p) => p.id === el.dataset.id), () => shelf(context));
   actions.stNewer = (el) => { offset = Math.max(0, offset - 60); return start("shelf", el, context); };
@@ -178,7 +200,7 @@ function edit(plan, options = {}) {
   ready();
   undo = null;
   const { focus, planRef, bindingsRef, bindings, target, subject, canReturn, selected, notice } = options;
-  sheet = { plan: structuredClone(plan), planRef, bindingsRef, map:newMap(!!options.map),
+  sheet = { plan: structuredClone(plan), planRef, bindingsRef, shared:options.shared, map:newMap(!!options.map),
     bindings: structuredClone(bindings || { name: tr("Local"), members: {} }),
     target, subject, canReturn, values: selected ? { [plan.inputs[0].id]: selected } : {}, limit: Math.min(20,catalog.limit),
     focus: focus || plan.steps[0]?.id || "params", tab: "Steps", notice, issues: [],
@@ -192,7 +214,7 @@ const assignable = (r) => r && ["api", "agent"].includes(r.mode);
 const memberKey = (r) => sheet.bindings.members[r.id];
 const dirty = () => sheet?.changed || sheet?.changedBindings;
 const keys = (r) => r.needs.map(nameOf).join(" · ");
-const optionsFor = (mode) => kit.items(mode === "agent").filter(([id]) =>
+const optionsFor = (mode) => kit.items(mode === "agent", "documentation").filter(([id]) =>
   mode === "api" ? id.startsWith("api/") : !id.startsWith("api/") && id !== "manual");
 function changed(binding = false, valuesOnly = false) {
   if (!valuesOnly) sheet[binding ? "changedBindings" : "changed"] = true;
@@ -307,17 +329,33 @@ function cleanMember(a) {
   return { connection, model, profile, profileRevision, agentProfile, budget };
 }
 function picker(row, member) {
-  const choices = optionsFor(row.mode);
-  if (!choices.length && !member) return warn(tr(row.mode === "api" ? "NoAPI" : "Need"));
+  const unavailable = [];
+  const choices = optionsFor(row.mode).filter(([id]) => {
+    if (!id.startsWith("api/")) return true;
+    const profile = catalog.profiles.find((p) => p.id === id.slice(4));
+    const problem = op.reason(profile, row.operation);
+    if (problem) unavailable.push(profile.name + " · " + problem);
+    return !problem;
+  });
+  const blocked = unavailable.length ? "<details><summary>"+esc(l("spUnavailable"))+"</summary>"+
+    unavailable.map(hint).join("") + hint(l("spChoose")) + "</details>" : "";
+  if (!choices.length && !member) return warn(row.operation ? l("spValidOnly") :
+    tr(row.mode === "api" ? "NoAPI" : "Need")) + blocked + hint(l("spManual"));
   const v = kit.keyFor(member);
   if (v && !choices.find(([id]) => id === v)) choices.push([v, l("teamMissing")]);
   return `<div class="stPick">${field(tr("Connection"),select("stConnection", [["",tr("Choose")],...choices],v))}
-    ${member ? kit.controls(member, "st", "stCatalog") + capabilities(member) +
+    ${blocked}${member ? kit.controls(member, "st", "stCatalog") + capabilities(member, row) +
       field(tr("Budget"), input("stBudget",member.budget,"",'type="number" min="1" max="500"')) : ""}</div>`;
 }
-function capabilities(member) {
+function capabilities(member, row) {
   if (member.connection !== "api") return "";
   const p = catalog.profiles.find((r) => r.id === member.profile && r.revision === member.profileRevision);
+  if (p && row.operation) {
+    const issue = op.reason(p, row.operation);
+    const proof = p.verified?.[row.operation];
+    return (issue ? warn(issue) : hint(proof ? l("spChecked")+" "+date(proof.expires,true) : l("spDeclared"))) +
+      op.balance(p.balance);
+  }
   const known = (p?.model === member.model?.id && p?.features || []).map((k) => tr("Cap_"+k));
   return hint([tr("TextFiles"), ...known].join(" · "));
 }
@@ -379,10 +417,11 @@ function stepInfo(row) {
     <div class="stMode">${field(tr("Mode"),select("stMode",modes.map((k) => [k,tr(k)]),row.mode))}
       ${box("stEnabled",tr("Enable"),row.enabled)}</div>
     ${hint(tr(row.mode+"Hint"))}
+    ${op.choices(row, catalog)}
     ${assignable(row) ? picker(row, memberKey(row)) : ""}
     ${row.mode === "tool" ? field(tr("Tool"), select("stTool", ["join","outline","bundle"].map((k)=>[k,tr(k)]),row.tool)) :
       field(tr("Instruction"), area("stInstruction",row.instruction,tr("Do"),4))}
-    ${row.mode !== "tool" ? formatField("stOutputType",row) : ""}
+    ${row.mode !== "tool" ? formatField("stOutputType",row,row.operation ? "disabled" : "") : ""}
     ${row.mode === "api" && row.type === "image" ? hint(tr("GenerateNote")) :
       row.type === "file" && ["agent","api"].includes(row.mode) ? hint(tr("WriteFileNote")) :
       row.type === "evidence" ? hint(tr("ReportNote")) : ""}
@@ -428,7 +467,7 @@ function draw() {
     ${esc(target ? tr("Scope") : tr("Detached"))}</span></div>`;
   const panel = `<div class="stPropsArea">${profile}<section class="stProps">
     ${notice ? '<div class="stNote">' + icon("info") + '<span>' + esc(tr(notice)) + "</span></div>" : ""}
-    ${props}</section></div>`;
+    ${sharing.originNote(sheet.shared,row)}${props}</section></div>`;
   display("edit", tr("Studio"), top + `<div class="stLayout${sheet.map.active?" stMapped":""}">${board()}${panel}</div>`);
   bindMap({view:sheet.map,plan,focus:mapFocus(),draw,pick:pickCard,link:(id) => {
     if (row && row.id !== id) flipLink(row,id);
@@ -462,9 +501,28 @@ function draw() {
       node.setAttribute("aria-label", row.name);
     };
     $("#stEnabled").onchange = (e) => { checkpoint(); row.enabled = e.target.checked; draw(); };
+    op.bindAction(row, changed, (action) => {
+      checkpoint();
+      if (action) {
+        row.operation = action;
+        row.options = {};
+        row.type = catalog.actions[action][1];
+      } else {
+        delete row.operation;
+        delete row.options;
+        row.type = "text";
+      }
+      if (memberKey(row)) { delete sheet.bindings.members[row.id]; changed(true); }
+      draw();
+    });
     $("#stMode").onchange = (e) => {
       checkpoint();
       row.mode = e.target.value;
+      if (!["api","manual"].includes(row.mode) && row.operation) {
+        delete row.operation;
+        delete row.options;
+        row.type = "text";
+      }
       if (memberKey(row)) { delete sheet.bindings.members[row.id]; changed(true); }
       if (row.mode !== "author") row.skills = [];
       if (row.mode === "tool") {
@@ -598,10 +656,12 @@ actions.stDeleteInput = (el) => {
 async function persist(kind, asCopy = false) {
   const original = sheet, ref = kind + "Ref", flag = kind === "bindings" ? "changedBindings" : "changed";
   const value = structuredClone(sheet[kind]);
-  const record = await api("studio-save", { ...(asCopy ? {} : sheet[ref]), kind, value });
+  const source = kind === "plan" ? { scopeTask:sheet.target?.id, copyFrom:asCopy ? sheet.planRef : undefined } : {};
+  const record = await api("studio-save", { ...(asCopy ? {} : sheet[ref]), ...source, kind, value });
   if (original !== sheet || !live()) return false;
-  catalog.library = [record, ...catalog.library.filter((i) => i.id !== record.id)];
+  remember(catalog,record);
   sheet[ref] = shr(record);
+  if (kind === "plan") sheet.shared = record.shared;
   if (JSON.stringify(value) === JSON.stringify(sheet[kind])) {
     sheet[kind] = record.value;
     sheet[flag] = false;
@@ -646,6 +706,7 @@ root.addEventListener("close", () => {
   sheet = undo = page = null;
 });
 function cautiousClose(e) {
+  if (live() && sharing.pendingClose(e,close)) return;
   if (!live() || !sheet || !dirty() || !["edit","preview","confirm","leave"].includes(page)) return;
   e.preventDefault();
   e.stopImmediatePropagation();
@@ -677,14 +738,18 @@ function targetInfo() {
 function recipients(proof) {
   return sheet.plan.steps.filter((s) => s.enabled).map((row, i) => {
     const a = proof?.recipients?.[row.id];
-    const label = a?.label ? dest(a) : routeLabel(row, memberKey(row));
+    const label = row.mode === "tool" ? tr(row.tool) : a?.label ? dest(a) : routeLabel(row, memberKey(row));
     return `<section class="stReviewRow">
       ${symbol(row.mode)}<div><strong>${counter(i+1)} · ${esc(row.name)}</strong>
+        ${row.operation ? hint(op.actionName(row.operation)) : ""}
+        ${row.mode==="api" ? op.actionTerms(row.operation,a) : ""}
+        ${op.balance(proof?.balances?.[row.id])}
         <p>${esc(label)} · ${esc(typeName(row.type))}</p>${a && address(a) ? hint(address(a)) : ""}
         <small>${esc(row.needs.length ? tr("Depends") + " · " + keys(row) : tr("NoLinks"))}</small>
         ${row.mode === "author" ? hint(tr("authorHint")) : ""}
-        ${row.instruction ? `<details><summary>${esc(tr("Instruction"))}</summary>
+        ${row.instruction || row.accept ? `<details ${sheet.shared?"open":""}><summary>${esc(tr("Instruction"))}</summary>
           <p>${esc(row.instruction)}</p>${hint(row.accept)}</details>` : ""}
+        ${sharing.checkRow(proof,row,i)}
       </div>${ib("stAmend",tr("Details"),"sliders",attr(row.id))}</section>`;
   }).join("");
 }
@@ -702,12 +767,14 @@ function reviewInput(proof = null) {
   }).join("");
   display(proof ? "confirm" : "preview", tr("Review"), `<div class="stReview"><div>
     ${label(sheet.plan.name)}${targetInfo()}
+    ${sheet.shared ? warn(l("shWhy")) + sharing.originNote(sheet.shared) : ""}
     ${proof ? title(tr("InputReview")) + inputSummary +
       datum(tr("Calls"), number(proof.calls) + " / " + number(proof.limit)) :
       params(true) + field(tr("Limit"),input("stLimit",sheet.limit,"",'type="number" min="1" max="'+catalog.limit+'"'))}
     ${hint(tr("Price"))}${attention ? title(tr("Problem")) + attention : ""}
     </div><div>${title(tr("Checklist"))}${hint(tr("Permits"))}${recipients(proof)}</div></div>`,
     btn("stEdit","Keep","back") + (proof ? main("stStart","Start","play") : main("stCheck","Verify","check")));
+  if (proof) sharing.bindReview(proof);
   if (!proof) {
     connectInputs();
     $("#stLimit").oninput = (e) => { sheet.limit = Number(e.target.value); changed(false,true); };
@@ -718,7 +785,11 @@ function payload() {
   return { plan, bindings, target, values, limit, planRef: changed ? null : planRef,
     bindingsRef: changedBindings ? null : bindingsRef };
 }
-actions.stPreview = () => { checkUploads(); reviewInput(); };
+actions.stPreview = () => {
+  if (sheet.shared && sheet.changed) { feedback(l("shUpdated")); return; }
+  checkUploads();
+  reviewInput();
+};
 actions.stAmend = (el) => {
   const id = el.dataset.id;
   selectStep(sheet.plan.steps.some((r) => r.id === id) ? id : "params");
@@ -741,7 +812,7 @@ actions.stCheck = async (el) => {
   reviewInput(proof);
 };
 actions.stStart = async (el) => {
-  const run = await api("studio-start", { ...payload(), confirmed:true, seal:sheet.proof.seal, request:sheet.request });
+  const run = await api("studio-start", { ...payload(), ...sharing.decisions(sheet.proof), confirmed:true, seal:sheet.proof.seal, request:sheet.request });
   if (live(el)) openRun(run,pendingOpen,Object.values(sheet.values).map((v) => v?.upload));
 };
 function openRun(run, epoch = pendingOpen, consumed = []) {
@@ -753,7 +824,7 @@ function openRun(run, epoch = pendingOpen, consumed = []) {
   const editAgain = (r) => {
     const t = state.current;
     const context = t && t.id === r.task ? contextOf(t) : {};
-    edit(r.plan, { ...context, map:map.active, bindings:r.bindings, planRef:r.planRef, bindingsRef:r.bindingsRef });
+    edit(r.plan, { ...context, map:map.active, bindings:r.bindings, planRef:r.planRef, shared:r.shared, bindingsRef:r.bindingsRef });
   };
   stopWatching = watchRun(run, { display, live, tr, status, symbol, label, title, main, btn, map,
     dest, address, counter, editAgain, picker, bindPicker, attr, optionsFor, cleanMember,

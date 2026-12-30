@@ -2,6 +2,7 @@
 
 import json
 import re
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -26,7 +27,35 @@ from .paths import Block, clean, digest, stamp
 from .profile import policy, spec_text, validate
 from .providers import environment
 from .review_protocol import feedback
-from .runner import Child, Login, Retry
+from .runner import Child, Login, Retry, run
+
+
+def directory_args(argv, rows, check):
+    if not rows:
+        return []
+    from gigacode2api.runner import command
+
+    reason = "Этот GigaCode CLI не подтвердил поддержку дополнительных папок. Выберите управляемый режим."
+    for row in rows:
+        if row["mode"] != "write" or "," in row["path"] or row["path"] != row["path"].strip():
+            raise Block("Для этого пути или режима доступа выберите управляемый диалог.")
+    try:
+        with tempfile.TemporaryDirectory(prefix="stolz-help-") as cwd:
+            code, out = run([*argv, "--safe-mode", "--help"], cwd, check, timeout=15, env=environment())
+    except Retry as exc:
+        raise Block(reason) from exc
+    help_text = re.sub(r"\x1b\[[\d;]*m", "", out.decode("utf-8", "replace"))
+    options = set(re.findall(r"(?:^|[,\s])(--(?:include-directories|add-dir))(?=[=,\s]|$)",
+                             help_text, flags=re.MULTILINE))
+    flag = next((f for f in ("--include-directories", "--add-dir") if f in options), None)
+    if code or not flag:
+        raise Block(reason)
+    args = [v for row in rows for v in (flag, row["path"])]
+    try:
+        command([*argv, *args])
+    except Block as exc:
+        raise Block("Эта установка GigaCode не принимает выбранный путь. Выберите управляемый диалог.") from exc
+    return args
 
 
 def message(home, t, *, material=None):
@@ -44,8 +73,22 @@ def message(home, t, *, material=None):
         targets=t["write"],
         note=t["note"],
     )
-    notice = packets.focus_request(t, data) + feedback(t, data) + frame(material, data)
+    from . import handoff
+
+    notice = packets.focus_request(t, data) + handoff.frame(t, data) + feedback(t, data) + frame(material, data)
     rules_text = "Соблюдай поручение и переданные правила. "
+    if t.get("directories"):
+        data["directories"] = [
+            dict(alias=r["alias"], name=Path(r["path"]).name,
+                 relative=str(Path(r["path"]).relative_to(t["root"], walk_up=True))
+                 if Path(t["root"]).anchor == Path(r["path"]).anchor else r["path"])
+            for r in t["directories"]
+        ]
+        rules_text += (
+            "Дополнительные папки перечислены в directories. Относительные пути даны от текущей "
+            "папки. Обращайся только к нужным для поручения файлам. Прочитай правила проекта "
+            "перед правкой. Укажи изменённые проекты, файлы и ограничения проверок отдельно. "
+        )
     if t.get("change"):
         rules_text += "Выполняй выбранные требования OpenSpec. "
     return clean(
@@ -177,8 +220,11 @@ def task(app, t, p):
     if t.get("nativePending"):
         raise Block("Исход прямого вызова неизвестен. Сначала сверьте последствия.")
     previous = t["session"]
+    argv = app.agent()
+    extra = directory_args(argv, t.get("directories"), check)
     args = [
-        *app.agent(),
+        *argv,
+        *extra,
         "--safe-mode",
         "--approval-mode",
         "default",

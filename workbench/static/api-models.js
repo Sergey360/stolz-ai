@@ -1,14 +1,16 @@
 import { available, l, number, date } from "./locale.js";
+import * as op from "./studio-actions.js";
 import {
   $, $$, actions, api, area, box, button, confirm, copy, datum, dialog, esc, feedback,
-  field, hint, hooks, input, requestFor, select, state, toast, warn,
+  field, hint, hooks, input, requestFor, select, state, toast, uid, warn,
 } from "./widgets.js";
 
 const grid = (...fields) => '<div class="grid">' + fields.join("") + "</div>";
 const title = (key) => "<h3>" + esc(l(key)) + "</h3>";
 const main = (action, key) => button(action, l(key), "", "mainButton");
 const dismiss = () => button("dismiss", l("close"));
-const protocol = (key) => key === "chat" ? "Chat Completions" : "Responses";
+const protocol = (key) => ({ chat:"Chat Completions", responses:"Responses", messages:"Anthropic Messages",
+  effects:"ElevenLabs · Sound Effects" })[key];
 const method = (row) => l("api_" + row.auth);
 const ref = (row) => ({ profile: row.id, revision: row.revision });
 const warning = (code) => warn(l("apiIssue_" + code));
@@ -36,8 +38,12 @@ window.addEventListener("pagehide", clearKey);
 export function apiSettings(tabs) {
   newPage("settings", tabs + '<div id="apiList" role="status">' + hint(l("loading")) + "</div>", dismiss());
   const list = $("#apiList");
-  receive(list, "profiles", {}, ({ profiles, enabled }) => {
+  receive(list, "profiles", {}, ({ profiles, enabled, reviews = [] }) => {
+    const charge = (r) => [l("spCharge_"+r.kind),r.group,date(r.created,true),r.receipt.slice(0,8)].join(" · ");
     list.innerHTML = (enabled ? hint(l("apiIntro")) : warn(l("apiDenied"))) +
+      (reviews.length ? title("spChargeHeading") + reviews.map((r,i) =>
+        '<section class="apiItem">'+hint(charge(r))+
+        button("spCharge",l("spChargeCheck"),"","subButton","data-receipt="+i)+"</section>").join("") : "") +
       profiles.map((row, i) => {
         const attr = "data-row=" + i;
         return '<section class="apiItem"><strong>' + esc(row.name) + "</strong>" +
@@ -46,12 +52,33 @@ export function apiSettings(tabs) {
             l("projects") + " · " + number(Object.keys(row.projects).length)].join(" · ")) +
           '<div class="row wrap">' +
           (enabled ? button("apiEdit", l("apiEdit"), "", "subButton", attr) : "") +
-          (enabled && row.ready ? button("apiCatalog", l("apiLoad"), "", "", attr) : "") +
-          button("apiDrop", l("apiDrop"), "", "danger", attr) + "</div></section>";
+          (enabled && row.ready && row.protocol !== "effects" ? button("apiCatalog", l("apiLoad"), "", "", attr) : "") +
+          button("apiDrop", l("apiDrop"), "", "danger", attr) + "</div>" + op.balance(row.balance) +
+          op.samples(row, i, enabled) + "</section>";
       }).join("") +
       (enabled ? button("apiAdd", l("apiAdd"), "plus", "mainButton") : "");
     const rowFor = (el) => profiles[Number(el.dataset.row)];
     const back = () => apiSettings(tabs);
+    actions.spCharge = (el) => {
+      const row = reviews[Number(el.dataset.receipt)];
+      confirm("spChargeCheck", l("spChargeHint"), (ok) => receive(ok, "review-charge",
+        {receipt:row.receipt,reviewed:true}, back), hint(charge(row)), l("spChargeDone"));
+    };
+    actions.spTrial = async (el) => {
+      const row = rowFor(el), operation = el.dataset.operation;
+      const trial = await api("studio-trial-preview", { ...ref(row), operation });
+      if (!present(el)) return;
+      const request = uid();
+      confirm("spTrial", l("spTrialText"), async (ok) => {
+        ok.disabled = true;
+        const run = await api("studio-trial", { ticket:trial.ticket, request, confirmed:true });
+        if (present(ok)) await actions.studioRun({dataset:{id:run.id}});
+      }, datum(l("spAction"),op.actionName(operation)) + datum(l("model"),row.model) +
+        datum(l("apiRecipient"),row.base) + datum(l("spTrialAgainst"),trial.example) +
+        hint(Object.values(trial.inputs).map(v=>v.name+" · "+number(v.size)+" B").join(", ")) +
+        op.details(trial.options) + op.actionTerms(operation,row) + hint(l("spVerifySample")) +
+        op.balance(trial.balance), l("spTrialAccept"));
+    };
     actions.apiAdd = () => editor({}, back);
     actions.apiEdit = (el) => editor(rowFor(el), back);
     actions.apiDrop = (el) => {
@@ -96,7 +123,7 @@ function editor(row, back, catalog = null) {
     catalog ? warning(catalog.error || "catalog") + hint(l("apiManual")) : "";
   newPage(row.id ? "apiEdit" : "apiAdd",
     grid(field(l("apiName"), input("apiName", row.name, "", "maxlength=80")),
-      field(l("apiProtocol"), select("apiProtocol", ["chat", "responses"].map((k) =>
+      field(l("apiProtocol"), select("apiProtocol", ["chat", "responses", "messages", "effects"].map((k) =>
         [k, protocol(k)]), row.protocol))) +
     field(l("apiBase"), input("apiBase", row.base, "https://models.example/v1", 'spellcheck="false"')) +
     hint(l("apiAddressHint")) +
@@ -112,12 +139,15 @@ function editor(row, back, catalog = null) {
     '<details id="apiFeatures"><summary>'+esc(l("stCapabilities"))+"</summary>"+
       hint(l("stFeatureHint"))+
       ["vision","pdf","generate"].map((k) => box("apiCap_"+k,l("stCap_"+k),row.features?.includes(k))).join("")+
-      "</details>" + rootChoices(row) + (row.id ? hint(l("apiUpdateHint")) : ""),
+      '</details><div id="spActions"></div>' + op.allowance(row) + rootChoices(row) + (row.id ? hint(l("apiUpdateHint")) : ""),
     button("apiList", l("back")) + main("apiSave", "save"));
   actions.apiList = back;
   function login() {
     const auth = text("apiAuth");
-    const reuse = row.ready && row.auth === auth && text("apiBase") === row.base;
+    const mode = text("apiProtocol");
+    const family = (v) => ["chat","responses"].includes(v) ? "openai" : v;
+    const reuse = row.ready && row.auth === auth && text("apiBase") === row.base &&
+      family(row.protocol) === family(mode);
     $("#apiLogin").innerHTML = auth === "memory" ?
       field(l("apiKey"), input("apiKey", "", reuse ? l("apiKeyKeep") : "",
         'type="password" maxlength=2048 spellcheck="false"')) +
@@ -130,9 +160,19 @@ function editor(row, back, catalog = null) {
     };
   }
   function resetCapabilities() {
+    const origin = text("apiProtocol");
+    $("#apiFeatures").hidden = !["chat","responses"].includes(origin);
+    $("#spActions").innerHTML = op.capabilityChecks({}, origin);
     for (const input of $$("#apiFeatures input")) input.checked = false;
   }
-  $("#apiProtocol").onchange = resetCapabilities;
+  $("#spActions").innerHTML = op.capabilityChecks(row, text("apiProtocol"));
+  $("#apiFeatures").hidden = !["chat","responses"].includes(text("apiProtocol"));
+  $("#apiProtocol").onchange = () => {
+    resetCapabilities();
+    login();
+    $("#apiLevels").value = "";
+    populate("");
+  };
   $("#apiBase").oninput = () => {
     resetCapabilities();
     login();
@@ -173,7 +213,7 @@ function editor(row, back, catalog = null) {
       auth: text("apiAuth"), credential: $("#apiKey")?.value || "", forget: !!$("#apiForget")?.checked,
       variable: $("#apiVariable")?.value.trim() || "", model: text("apiModel"),
       effort: text("apiEffort"), efforts: levels(),
-      standalone: $("#apiDetached").checked,
+      ...op.extraSettings(), standalone: $("#apiDetached").checked,
       features: ["vision","pdf","generate"].filter((k) => $("#apiCap_"+k).checked),
       roots: $$(".apiRoots input:checked").map((input) => input.dataset.root),
     };
@@ -207,7 +247,7 @@ function compose(previous = null) {
   const target = requestFor(t);
   newPage("apiCompose", '<div id="apiLoading">' + hint(l("loading")) + "</div>", dismiss());
   return receive($("#apiLoading"), "profiles", {}, ({ profiles, enabled }) => {
-    const choices = profiles.filter((p) => p.ready && Object.hasOwn(p.projects, t.projectKey));
+    const choices = profiles.filter((p) => p.ready && p.protocol !== "effects" && Object.hasOwn(p.projects, t.projectKey));
     if (previous && !choices.some((p) => p.id === previous.profile && p.revision === previous.profileRevision)) {
       newPage("apiCompose", warn(l("api_stale")), dismiss());
       return;
@@ -282,12 +322,14 @@ function stepPage(item) {
   const target = datum(l("apiConnection"), item.name) + datum(l("apiRecipient"), item.endpoint) +
     datum(l("apiProtocol"), protocol(item.protocol)) + datum(l("apiAuth"), method(item)) +
     datum(l("model"), item.model) + datum(l("effort"), item.effort || l("apiNoEffort")) +
-    datum(l("revision"), item.revision) + (item.node ? datum(l("stage"), item.node) : "");
+    op.balance(item.balance) + datum(l("revision"), item.revision) + (item.node ? datum(l("stage"), item.node) : "");
   const inputs = title("apiInstruction") + raw(item.instruction) + title("apiInput") + raw(item.fragment);
   const info = datum(l("apiStatus"), l("api_" + item.state)) +
     (item.error ? warning(item.error) : "") + (item.state === "unknown" ? warn(l("apiUnknown")) : "") +
     (waiting ? hint(l("apiHelpWait")) : "");
   const output = response ? title("result") + raw(response.text) +
+    (item.usage?.tokens != null ? datum(l("stTokens"),number(item.usage.tokens)) : "") +
+    (item.usage?.usd ? datum(l("stReportedCost"),item.usage.usd+" USD") : hint(l("stCostUnknown"))) +
     datum(l("apiReported"), response.reportedModel || l("apiUnreported")) +
     datum(l("apiReportedEffort"), response.reportedEffort || l("apiUnreported")) +
     (delivery ? datum(l("apiDelivery"), l("apiDelivery_" + delivery)) :

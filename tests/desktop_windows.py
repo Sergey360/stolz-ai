@@ -196,6 +196,55 @@ def navigation(client, service, key, base, log):
         )
 
 
+def closing(client, service, key, base, log):
+    """DC03–DC04. Run only on a disposable two-window service."""
+    first, _ = client.state()
+    second, row, _ = client.add(first, "current")
+    assert row["text"] == trial.DRAFT
+    client.step(first, "stop-open")
+    client.at(first, lambda w: w["reviewStop"])
+    client.step(second, "compose-mark")
+    client.at(second, lambda w: w["composing"] and w["dirty"])
+    client.step(first, "stop-confirm")
+    client.at(first, lambda w: w["blockedStop"])
+    assert not service.app.closing
+    client.step(first, "stop-cancel")
+    client.at(first, lambda w: w["stopHidden"])
+    client.step(second, "close-window")
+    held = client.at(second, lambda w: w["guard"])
+    assert held["text"] == trial.DRAFT + "я"
+    client.step(second, "close-no")
+    client.step(second, "compose-end")
+    saved = client.at(second, lambda w: not w["dirty"] and not w["composing"])
+    assert saved["draft"] > row["draft"]
+    assert saved["text"] == held["text"]
+
+    # A different task saves while this one has unsaved local input.
+    other = next(c["id"] for c in service.app.store.cards() if c["id"] != key)
+    client.step(first, "select-" + other)
+    client.at(first, lambda w: w["id"] == other)
+    if sys.platform == "win32":
+        client.step(second, "late-mark")
+    else:
+        client.step(second, "compose-mark")
+        client.step(second, "close-window")
+    held = client.at(second, lambda w: w["guard"] and w["composing"])
+    client.step(second, "close-no")
+    client.step(first, "type")
+    client.at(first, lambda w: w["text"] == "!" and not w["dirty"] and w["draft"] > 0)
+    client.step(second, "disconnect")
+    client.send("mw-exit")
+    stayed = client.at(second, lambda w: w["guard"] and w["offline"])
+    assert stayed["text"] == held["text"] and stayed["dirty"]
+    client.step(second, "close-no")
+    client.step(second, "close-window")
+    client.at(second, lambda w: w["guard"])
+    client.step(second, "close-yes")
+    client.state(lambda _, rows: list(rows) == [first])
+    assert not log["message"] and not log["control"] and not service.app.closing
+    print("DC03/DC04: composition, late input, cross-window guard, offline close and separate save OK")
+
+
 def mixed(client, service, key, base, log):
     from playwright.sync_api import expect, sync_playwright
 
@@ -504,6 +553,7 @@ def run(binary, output, case):
         {
             "navigation": navigation,
             "mixed": mixed,
+            "closing": closing,
             "resources": resources,
             "repeated": repeated,
         }[case](*lab)
@@ -515,7 +565,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument(
         "--case",
-        choices=("navigation", "mixed", "resources", "repeated"),
+        choices=("navigation", "mixed", "closing", "resources", "repeated"),
         default="navigation",
     )
     args = parser.parse_args()

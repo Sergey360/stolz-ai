@@ -63,6 +63,25 @@ class Author(Workspace):
                          revision=t["revision"], expected=t["generation"])
         self.assertTrue(self.get()["needsDirection"])
 
+    def test_confirmed_shutdown_during_cli_never_replays_turn(self):
+        from tests.test_service_control import stop
+
+        self.app.argv = agent("slow")
+        self.create()
+        self.app.start()
+        until = time.monotonic() + 10
+        while (self.get().get("turn") or {}).get("phase") != "sending":
+            self.assertLess(time.monotonic(), until, self.get()["state"])
+            time.sleep(0.03)
+        self.assertEqual(stop(self.app)["counts"]["running"], 1)
+        self.restart()
+        saved = self.get()
+        self.assertEqual(saved["state"], "blocked")
+        self.assertTrue(details(self.app, self.key)["uncertain"])
+        self.assertEqual(saved["restarts"], 0)
+        with self.assertRaises(Block):
+            self.app.control(self.key, "resume")
+
     def test_deadline_is_monotonic_and_reported_once(self):
         self.create()
         t = self.get()

@@ -5,6 +5,7 @@ import {
   actions,
   api,
   area,
+  box,
   brand,
   button,
   close,
@@ -28,7 +29,10 @@ import {
   uid,
   warn,
 } from "./widgets.js";
+import { taskFolders } from "./directories.js";
+import { membersButton, opinionRows } from "./routing.js";
 import { apiBar } from "./api-models.js";
+import { initiativeBar } from "./initiatives.js";
 import { studioBar, studioTools } from "./studio.js";
 import { teamActivity, roleSummary } from "./teams.js";
 import { markdown } from "./markdown.js";
@@ -324,16 +328,15 @@ function reviewTitle(step) {
     step.model?.id].filter(Boolean).join(" · ");
 }
 function reviewRound(step, names) {
-  const findings = step.output?.findings || [];
+  const finding = (f) =>
+    '<section class="reviewFinding"><strong>' + esc(f.path + ":" + f.line) +
+    "</strong>" + datum(l("reviewCondition"), f.condition === "technical" ? l("reviewTechnical") : names?.[f.condition] || f.condition) +
+    datum(l("reviewProblem"), f.problem) + datum(l("reviewExpected"), f.expected) +
+    "</section>";
   return "<h3>" + esc(reviewTitle(step)) + "</h3>" +
     (step.model ? datum(l("applied"), modelText(step.model)) : "") +
     (step.manual ? datum(l("owner"), step.manual.note) : "") +
-    findings.map((f) =>
-      '<section class="reviewFinding"><strong>' + esc(f.path + ":" + f.line) +
-      "</strong>" + datum(l("reviewCondition"), f.condition === "technical" ? l("reviewTechnical") : names?.[f.condition] || f.condition) +
-      datum(l("reviewProblem"), f.problem) + datum(l("reviewExpected"), f.expected) +
-      "</section>"
-    ).join("");
+    (step.reviewers ? opinionRows(step, finding) : (step.output?.findings || []).map(finding).join(""));
 }
 function checkTitle(value) {
   if (language() === "ru") return value;
@@ -347,11 +350,15 @@ function checkTitle(value) {
   if (value.startsWith(prefix)) return l("reviewCheckRule") + " · " + value.slice(prefix.length);
   return value;
 }
-function reviewContent(step) {
+function reviewContent(step, choices = "") {
   return reviewRound(step, step.conditions) +
     (step.state === "held" ?
-      warn(language() === "ru" ? step.reason : l(step.messageKey)) + hint(l("reviewRecovery")) : "") +
-    datum(l("snapshot"), step.snapshot) +
+      warn(step.conflict ? l("opinionConflict") : language() === "ru" ? step.reason : l(step.messageKey)) +
+      (step.complete === false ? hint(l("opinionIncomplete")) : step.conflict ? "" : hint(l("reviewRecovery"))) : "") +
+    choices +
+    (step.reviewers ? "<details><summary>" + esc(l("opinionDetails")) + "</summary>" +
+      datum(l("opinionVersion"), step.version) + datum(l("snapshot"), step.snapshot) + "</details>"
+      : datum(l("snapshot"), step.snapshot)) +
     (step.paths.length ? datum(l("reviewScope"), step.paths.join(", ")) : warn(l("reviewIncomplete"))) +
     datum(l("checks"), step.checks.map(checkTitle).join(" · ")) +
     (step.attempts.length ? "<details><summary>" + esc(l("reviewEarlier")) + "</summary>" +
@@ -369,14 +376,34 @@ function reviewCard(t) {
     "</div>" +
     (summary ? '<div class="reviewExcerpt">' +
       esc(summary.path + ":" + summary.line + " · " + summary.problem) + "</div>" : "") +
-    (step.state === "held" ? hint(l("reviewRecovery")) : "") + "</section>";
+    (step.state === "held" ? hint(l(step.conflict ? "opinionConflict" :
+      step.complete === false ? "opinionIncomplete" : "reviewRecovery")) : "") + "</section>";
 }
 actions.reviewInfo = () => {
   const t = state.current;
   if (!t?.reviewStep) throw Error(l("error_stale"));
-  dialog(l("codeReview"), reviewContent(t.reviewStep) + hint(l("reviewRoleHelp")),
-    button("dismiss",l("back")), "codeReview");
+  const step = t.reviewStep;
+  const choose = step.canReturn && !t.queue.length && !t.uncertain && ["paused","blocked"].includes(t.state);
+  const items = choose ? headingChoices(step) : "";
+  dialog(l("codeReview"), reviewContent(step, items) + hint(l("reviewRoleHelp")),
+    button("dismiss",l("back")) +
+    (step.state === "held" && step.complete && !t.uncertain && !t.queue.length
+      ? button("reviewManually", l("reviewManually"), "check", "subButton") : "") +
+    (choose ? button("reviewReturn", l("reviewReturn"), "restore", "mainButton") : ""), "codeReview");
+  actions.reviewReturn = () => {
+    const note = $("#opinionNote").value.trim();
+    const findings = $$("#dialogText [data-finding]:checked").map((el) => Number(el.dataset.finding));
+    if (!findings.length || !note || note.length > 1500) throw Error(l("opinionNeedNote"));
+    return control(t, "reviewReturn", { expected: step.id, text: { note, findings } });
+  };
 };
+function headingChoices(step) {
+  return "<h3>" + esc(l("opinionChoose")) + "</h3>" +
+    step.output.findings.map((row, i) => box("opinionItem" + i,
+      row.path + ":" + row.line + " · " + row.problem + " → " + row.expected,
+      false, 'data-finding="' + i + '"')).join("") +
+    field(l("opinionReason"), area("opinionNote", "", "", 3));
+}
 actions.reviewManually = () => {
   const t = state.current, step = t?.reviewStep;
   if (step?.state !== "held") throw Error(l("error_stale"));
@@ -392,6 +419,7 @@ function runControls(t, extra = false) {
   if (t.syncIntent) return button("markInspect", l("markInspect"), "alert", "mainButton");
   if (t.uncertain) return button("reconcile", l("reconcile"), "alert", "subButton");
   if (t.state === "cancelled" || t.released) return "";
+  if (t.handoffWait && t.state === "paused") return button("focus", l("continue"), "compose", "subButton");
   if (t.acpUnavailable && t.state === "blocked") return button("useCli", l("useCli"), "play", "mainButton");
   if (t.plan.needsReview) return button("plan", l("planReview"), "layers", "mainButton");
   if (t.state === "planning") return button("bind", l("specBind"), "layers", "mainButton");
@@ -417,7 +445,8 @@ function runControls(t, extra = false) {
     }
     return (
       (t.reviewStep?.state === "held" && !t.queue.length
-        ? button("reviewManually", l("reviewManually"), "check", "mainButton")
+        ? t.reviewStep.reviewers ? button("reviewInfo", l("routeReviews"), "check", "mainButton")
+          : button("reviewManually", l("reviewManually"), "check", "mainButton")
         : button("resume", l("resume"), "play", "mainButton")) +
       (extra && t.state === "blocked" ? button("refresh", l("refresh"), "restore") : "")
     );
@@ -560,6 +589,7 @@ export function drawTools() {
   if (!t) return;
   $("#profile").innerHTML = icon("sliders") + '<span class="cut">' + esc(routeText(t)) + "</span>";
   $("#profile").title = l("routeInfo");
+  membersButton();
   const x = reading(t);
   $("#ctx").title = x.title;
   $("#ctx").innerHTML = icon("context") + "<span>" + esc(l("context")) + "</span> " + esc(x.percent || "");
@@ -600,6 +630,7 @@ export async function renderTask({ switching = false, pin = false } = {}) {
     (t.result && ["ready", "sending", "held", "returned"].includes(t.reviewStep?.state)
       ? hint(l("reviewDraft")) : "") +
     (t.result ? resultTools(t) : "") +
+    initiativeBar(t) +
     studioBar(t) +
     apiBar(t) +
     teamActivity(t) +
@@ -866,6 +897,7 @@ function about(t) {
     "</div>" +
     (t.focus ? datum(l("activeStage"), t.goal) : "") +
     datum(l("project"), t.feature?.source || t.root) +
+    taskFolders(t) +
     (t.feature ? datum(l("workingTree"), t.root) + datum(l("branch"), t.feature.branch) : "") +
     datum(l("revision"), t.revision) +
     datum(l("step"), t.steps + " / " + state.services.limit) +

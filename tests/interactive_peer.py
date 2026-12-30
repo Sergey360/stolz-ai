@@ -17,6 +17,14 @@ def receive():
 
 
 mode = sys.argv[1]
+if "--help" in sys.argv:
+    assert not list(Path.cwd().iterdir())
+    if mode == "old-client":
+        print("  --add-directory, --include-directories-disabled  unsupported")
+    else:
+        print("  --include-directories, --add-dir  [array]")
+    sys.exit()
+
 if "--input-format" not in sys.argv:
     assert (
         "--resume" not in sys.argv
@@ -90,6 +98,20 @@ def ask_permission(name, rid, args, expected):
     if expected == "allow":
         assert response["response"] == {"behavior": "allow"}
 
+
+if mode == "sibling":
+    assert Path.cwd().name == "Заметки"
+    extras = [Path(sys.argv[i + 1]) for i, v in enumerate(sys.argv) if v == "--include-directories"]
+    if extras:
+        assert extras == [Path.cwd().parent, Path.cwd().parent.parent / "Другой каталог"]
+        item = extras[0] / "Сервис" / "тест.txt"
+        assert item.read_text("utf-8") == ("Первый" if resume and "позже" not in text else "Старт")
+        assert "directories" in text
+        ask_permission("write_file", "sibling", dict(path=str(item)), "allow")
+        item.write_text("Второй" if resume else "Первый", "utf-8")
+        emit(type="user", message={"content": [dict(type="tool_result", tool_use_id="csibling", is_error=False)]})
+    emit(type="result", session_id=sid, is_error=False, subtype="success", result="Готово")
+    sys.exit()
 
 if mode == "dialog":
     assert "OpenSpec" not in text

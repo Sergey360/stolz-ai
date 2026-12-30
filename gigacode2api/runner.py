@@ -55,12 +55,26 @@ def executable(name):
     return str(Path(exe).resolve())
 
 
+def batch_directory(argv, i):
+    """Only allow literal drive paths for the two GigaCode directory options."""
+    import re
+
+    return (
+        i > 1
+        and Path(argv[0]).name.lower() in ("gigacode.cmd", "gigacode.bat")
+        and argv[i - 1] in ("--include-directories", "--add-dir")
+        and bool(re.fullmatch(r"[a-zA-Z]:[\\/][\w .\\/\-]+", argv[i]))
+        and ".." not in argv[i].replace("\\", "/").split("/")
+    )
+
+
 def command(argv):
     if os.name == "nt" and str(argv[0]).lower().endswith((".bat", ".cmd")):
         import re
 
-        # Native batch launchers must never interpolate paths or arbitrary text.
-        if any(not re.fullmatch(r"[a-zA-Z0-9._/-]+", s) for s in argv[1:]):
+        # No shell expansions, metacharacters, arbitrary text, UNC or alternate streams.
+        if any(not re.fullmatch(r"[a-zA-Z0-9._/-]+", s) and not batch_directory(argv, i)
+               for i, s in enumerate(argv[1:], 1)):
             raise Block("Недопустимый параметр командного файла")
         if any(x in str(argv[0]) for x in '%!"&|^<>'):
             raise Block("Недопустимый путь к командному файлу")

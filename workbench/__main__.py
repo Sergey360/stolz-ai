@@ -5,7 +5,6 @@ import json
 import os
 import sys
 import tempfile
-import webbrowser
 from http.client import HTTPConnection
 from pathlib import Path
 
@@ -14,9 +13,9 @@ from .giga import probe, wire
 from .runner import Block
 
 
-def default_profile(base, current="GigaAISDLC", previous="AgentWorkbench"):
-    """Never start an empty profile over an existing user's policy."""
-    choices = (base / current, base / previous)
+def default_profile(base, names=("StolzAI", "GigaAISDLC", "AgentWorkbench")):
+    """Keep the one existing profile, including its policy and resource leases."""
+    choices = tuple(base / name for name in names)
     present = []
     for path in choices:
         try:
@@ -30,20 +29,23 @@ def default_profile(base, current="GigaAISDLC", previous="AgentWorkbench"):
         if not path.is_dir() or path.is_symlink() or path.is_junction():
             raise Block("Укажите профиль через --home. Нужен отдельный каталог.")
         present.append(path)
-    if len(present) == 2:
-        raise Block("Найдены оба профиля. Укажите нужный каталог через --home.")
+    if len(present) > 1:
+        raise Block("Найдено несколько профилей. Укажите нужный каталог через --home.")
     return present[0] if present else choices[0]
 
 
 def location():
     if os.name == "nt":
-        return default_profile(Path(os.environ["LOCALAPPDATA"]))
+        base = Path(os.environ.get("LOCALAPPDATA", ""))
+        if not base.is_absolute():
+            raise Block("Не удалось определить LOCALAPPDATA. Укажите каталог через --home.")
+        return default_profile(base)
     if sys.platform == "darwin":
         return default_profile(Path.home() / "Library/Application Support")
+    base = Path(os.getenv("XDG_STATE_HOME", ""))
     return default_profile(
-        Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")),
-        "giga-ai-sdlc",
-        "agent-workbench",
+        base if base.is_absolute() else Path.home() / ".local/state",
+        ("stolz-ai", "giga-ai-sdlc", "agent-workbench"),
     )
 
 
@@ -69,31 +71,32 @@ def request(info, endpoint, data):
 
 
 def run():
-    if "task" in sys.argv[1:] or "tui" in sys.argv[1:]:
-        from . import terminal
+    from . import terminal
 
-        target = terminal.entry(sys.argv[1:])
-        if target:
-            code = terminal.run(*target, location)
-            if code:
-                raise SystemExit(code)
-            return
+    # Keep command recognition in one place. A legacy task key can also be a command name.
+    target = terminal.entry(sys.argv[1:])
+    if target:
+        code = terminal.run(*target, location)
+        if code:
+            raise SystemExit(code)
+        return
     # Keep profile selection usable without importing the entire controller in a window helper.
     from .api_profiles import take_variables
     from .engine import Engine
-    from .server import Server, offline_example
+    from .server import offline_example
 
     api_variables = take_variables()
     if os.name != "nt":
         os.umask(0o077)
     parser = argparse.ArgumentParser(
         prog="stolz", description="Stolz AI",
-        epilog="stolz task --help  ·  stolz tui --help",
+        epilog="stolz task --help  ·  stolz tui --help  ·  stolz providers --help",
     )
     parser.add_argument("--home", type=Path, help="Личный каталог Stolz AI")
     parser.add_argument("--agent", type=Path, help="Путь к установленному GigaCode")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--window-owner", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--window-recovery", default="", help=argparse.SUPPRESS)
     parser.add_argument(
         "--port", type=int, default=8765, help="Порт команды api на 127.0.0.1"
     )
@@ -141,6 +144,8 @@ def run():
     )
     parser.add_argument("key", nargs="?", default="")
     a = parser.parse_args()
+    if a.window_recovery and not a.window_owner:
+        parser.error("--window-recovery requires --window-owner")
     if a.window_owner and (a.command != "start" or not a.no_browser or not a.home):
         parser.error("--window-owner requires a specific headless start")
     if a.command == "setup-policy":
@@ -322,42 +327,10 @@ def run():
             payload["action"] = json.load(sys.stdin)
         print(wire(request(info, action, payload)))
         return
-    if a.window_owner and os.path.lexists(marker):
-        # The window helper must prove an existing owner itself, even when two
-        # processes raced to start it. Never send a bearer as a side effect here.
-        return
-    try:
-        app = Engine(home, agent, api_variables=api_variables)
-    except Block:
-        if a.window_owner or not marker.is_file():
-            raise
-        info = json.loads(marker.read_text("utf8"))
-        request(info, "ping", {})
-        url = f"http://127.0.0.1:{info['port']}/#{info['token']}"
-        if not a.no_browser:
-            webbrowser.open(url)
-        return
-    owned_marker = None
-    try:
-        with Server(app) as srv:
-            with marker.open("x" if a.window_owner else "w", encoding="utf-8") as file:
-                owned_marker = os.fstat(file.fileno())
-                file.write(wire({"port": srv.server_port, "token": srv.token}))
-            app.start()
-            if not a.no_browser:
-                webbrowser.open(srv.url)
-            elif sys.stdout:
-                print(f"Stolz AI · {srv.origin} · PID {os.getpid()}", flush=True)
-            try:
-                srv.serve_forever(poll_interval=0.25)
-            except KeyboardInterrupt:
-                pass
-    finally:
-        try:
-            if owned_marker and marker.exists() and os.path.samestat(owned_marker, marker.lstat()):
-                marker.unlink(missing_ok=True)
-        finally:
-            app.close()
+    from .service_owner import launch
+
+    launch(home, agent, api_variables, window=a.window_owner,
+           expected=a.window_recovery, no_browser=a.no_browser)
 
 
 def main():

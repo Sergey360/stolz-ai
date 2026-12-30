@@ -18,6 +18,7 @@ from .paths import (
     commit,
     digest,
     inventory,
+    listing,
     read,
     reconcile_backup,
     stamp,
@@ -30,7 +31,7 @@ from .runner import executable, run
 FIELDS = {
     "list": {"prefix"},
     "read": {"path", "offset"},
-    "search": {"query"},
+    "search": {"query", "prefix"},
     "replace": {"path", "old", "new"},
     "write": {"path", "text"},
     "verify": set(),
@@ -108,6 +109,11 @@ def check_snapshot(t):
         spec.check_version(t, spec.versions(t, spec_text(t)))
 
 
+def review_policy(t):
+    cfg = t.get("routing") or {}
+    return [cfg.get("reviews", []), cfg.get("distinct", False), cfg.get("pinnedReviewer"), t.get("reviewer")]
+
+
 def snapshot(t):
     return digest(
         wire(
@@ -116,6 +122,8 @@ def snapshot(t):
                 t["id"],
                 *([t["feature"]] if t.get("feature") else []),
                 t["root_id"],
+                *([t["directories"]] if t.get("directories") else []),
+                *([digest(wire(review_policy(t)))] if any(review_policy(t)[:3]) else []),
                 t["policy"],
                 t["skills"],
                 t["rules"],
@@ -195,7 +203,21 @@ def context(home, t, response=None, *, material=None):
         data.update(
             recent=[], files=files[:30], current={}, history=data["history"][-4:]
         )
-    notice = packets.focus_request(t, data) + feedback(t, data) + frame(material, data)
+    from . import handoff
+
+    notice = packets.focus_request(t, data) + handoff.frame(t, data) + feedback(t, data) + frame(material, data)
+    if t.get("directories"):
+        data["directories"] = [
+            dict(name=Path(item["path"]).name, prefix=item["alias"], mode=item["mode"])
+            for item in t["directories"]
+        ]
+        notice += (
+            "В directories указаны дополнительные папки. Для list и search передай prefix "
+            "с именем папки, например @dir1 или @dir1/Service. В read, write и replace "
+            "используй тот же префикс, например @dir1/Service/README.md. Для основного "
+            "проекта префикс не нужен. Режим read разрешает только чтение. В режиме write "
+            "менять можно только перечисленные в write файлы.\n"
+        )
     if t.get("withoutSpec") and t["mode"] == "analysis":
         notice += (
             "Для обсуждения без привязки к файлам можно сразу ответить через finish. "
@@ -241,10 +263,10 @@ def policy_steps(home, t):
     return policy(home)[0]["maxSteps"] - t["steps"]
 
 
-def scan(t, query):
+def scan(t, query, prefix=""):
     needle = clean(query, 200).casefold()
     hits = []
-    for name in inventory(Path(t["root"]), limit=750):
+    for name in listing(t, prefix, 750):
         try:
             content = fetch(t, name)
         except (Block, OSError):
@@ -351,7 +373,7 @@ def inspect_action(home, t, a, check):
             return {"error": "Изменений нет"}
         return Mutation(label, path, before, text)
     if op == "list":
-        return inventory(Path(t["root"]), a.get("prefix", ""), 220)
+        return listing(t, a.get("prefix", ""), 220)
     if op == "read":
         offset = a.get("offset", 0)
         if type(offset) is not int or offset < 0:
@@ -380,7 +402,7 @@ def inspect_action(home, t, a, check):
             "text": raw[offset : offset + 24000],
         }
     if op == "search":
-        return scan(t, a["query"])
+        return scan(t, a["query"], a.get("prefix", ""))
     if op == "status":
         return status(t, check)
     if op == "finish":
@@ -420,6 +442,10 @@ def recover(t):
     if actual == op["after"]:
         t["reads"][label] = actual
         t["modified"][label] = actual
+        if t.get("handoff"):
+            from .handoff import saved
+
+            saved(t, label)
         if t.get("reviewer", {}).get("enabled") and t["route"] == "cli":
             # Keep the first confirmed preimage even if the bounded diff log rolls over.
             files = t.setdefault("reviewFiles", {"paths": {}})

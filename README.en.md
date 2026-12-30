@@ -4,11 +4,21 @@
 
 Stolz AI keeps a project’s conversations, file changes and checks together. A local service manages the queue. Close the browser tab and come back while your agent works.
 
-**[Download Stolz AI 2.10.0](https://github.com/Sergey360/stolz-ai/releases/tag/v2.10.0)**. Choose the Windows x64 ZIP, the macOS DMG for Apple Silicon (arm64) or Intel (x64), or the Linux x64 AppImage or tar.gz. Desktop includes Python, the local service, browser interface and `stolz` command. Windows and macOS may restrict launch. There is no verified publisher signature or Apple notarization.
+**[Download Stolz AI 2.17.0](https://github.com/Sergey360/stolz-ai/releases/tag/v2.17.0)**. Choose the Windows x64 ZIP, the macOS DMG for Apple Silicon (arm64) or Intel (x64), or the Linux x64 AppImage or tar.gz. Desktop includes Python, the local service, browser interface and `stolz` command. Windows and macOS may restrict launch. There is no verified publisher signature or Apple notarization.
 
 For a browser-only setup with Python 3.12 or 3.13 installed, download `Stolz-AI.pyz` and run `python Stolz-AI.pyz`. On macOS or Linux use `python3` if needed. For setup with an agent or a local build, choose `Stolz-AI-source.zip`.
 
-**Build a pipeline.** Select part of a reply and click **Run with…** to send it to another model. Add a return to the same author or continue manually. Open **Pipelines** in the browser to save a sequence, change connections or review a result. Steps run one at a time. Saving a pipeline, an assignment profile, run state or attachment capabilities upgrades the local database to format 10.
+**New in 2.17.0.** [Switch the executor in a chat](docs/guide.md#handoff), prepare a fallback for a quota refusal, or compare up to three reviews of the same code. Open **Participants** to see who will receive your task.
+
+**Project folders.** To work with notes and code from separate projects in the same chat, [add extra folders](docs/guide.md#extra-directories) to your main project once. Select read or edit access for new tasks.
+
+Since 2.15.1, Desktop can restart the local service after a crash when the profile is free. Closing a window leaves work running. Use **Window settings → Stop Stolz AI** to review unfinished work and stop the service for that profile.
+
+Since 2.15.0, [share a pipeline](SHARING.md#english) in one file. Recipients can compare versions, create a separate local copy and choose their own models. Try the [two-note example](examples/outline.stolz.json) offline first.
+
+Since 2.14.0 you can choose an operation for audio, scans or video, or set up Anthropic Messages. Test each new operation with the intended model before using project data. Video needs an external FFmpeg executable. See the [connection contracts](ADAPTERS.md#claude-isolation).
+
+**Build a pipeline.** Select part of a reply and click **Run with…** to send it to another model. Add a return to the same author or continue manually. Open **Pipelines** in the browser to save a sequence, change connections or review a result. Steps run one at a time. Saving a pipeline, assignments, run state or attachment capabilities requires storage format 10 or later. Imported pipelines and project origin records require format 13.
 
 **[Files and images](docs/guide.md#materials).** Try **Pipelines → Text and image** to prepare a ZIP on your own device without calling a model. Select **Map** to see how each file reaches its recipients. After changing a version, rerun just the steps that depended on it.
 
@@ -33,6 +43,8 @@ Use Python 3.12 or 3.13 with its standard library. Extract the source archive in
 | Create start and stop shortcuts | `.\stolz.cmd shortcuts` | `sh ./stolz shortcuts` |
 | Find your profile | `.\stolz.cmd profile` | `sh ./stolz profile` |
 | Stop an idle service | `.\stolz.cmd stop` | `sh ./stolz stop` |
+
+Starting with 2.15.1, a new profile uses `StolzAI` on Windows and macOS or `stolz-ai` on Linux. An existing profile stays in its original folder. Run `stolz profile` to see the path. If several profiles exist, select one with `--home` before the command.
 
 To switch languages, open **Настройки** (Settings), choose English in the general settings and save. You can also create shortcuts from Settings. To use a setup agent, ask it to follow [START.md](START.md). Keep your profile and any personal decision policy outside version control. Stop the service and back up your working profile before an upgrade.
 

@@ -1,6 +1,6 @@
 """Schedule a separate review between author turns without holding a second slot."""
 
-from . import conversation, models, pipeline, planning, resources, review_inputs, role_calls, turns
+from . import conversation, models, pipeline, planning, resources, review_inputs, role_calls, routing, turns
 from .operations import check_snapshot, snapshot
 from .paths import Block, clean, digest
 from .profile import policy, validate
@@ -53,6 +53,8 @@ def offer(app, t, proof):
         and not paths and not problem
         and (not previous or previous["state"] in ("accepted", "manual"))
     ):
+        if routing.has_panel(t):
+            proof["noReviewChanges"] = True
         return False
     step = pipeline.create(
         t,
@@ -64,6 +66,13 @@ def offer(app, t, proof):
     )
     step.update(proof=proof, paths=paths)
     t.update(reviewStep=step, proofs=[])
+    if routing.has_panel(t):
+        from . import panel
+
+        try:
+            panel.open_round(app, t, step)
+        except Block as exc:
+            problem = str(exc)
     stop = pipeline.stop_reason(
         step, remaining(t, policy(app.home)[0]), t["reviewer"]["rounds"]
     )
@@ -139,6 +148,10 @@ def complete(app, t):
 
 def execute(app, t, limits, check):
     step = t["reviewStep"]
+    if "panel" in step:
+        from . import panel
+
+        return panel.execute(app, t, limits, check)
     expected = step["id"]
     evaluation = Evaluation(review_inputs.build(t, step["proof"], step["paths"]))
     independent = role_calls.assigned(t, "reviewer")
@@ -214,7 +227,7 @@ def execute(app, t, limits, check):
             app.wake.set()
 
 
-def manual(app, t, expected, note):
+def manual(app, t, expected, note, *, send_back=False):
     if (
         t["id"] in app.active
         or t["state"] not in ("blocked", "paused")
@@ -222,15 +235,26 @@ def manual(app, t, expected, note):
         or (t.get("plan") or {}).get("needsReview")
     ):
         raise Block("Нет остановленной рецензии для ручной проверки")
-    note = clean(note, 1500).strip()
+    if not send_back:
+        note = clean(note, 1500).strip()
+        if not note:
+            raise Block("Опишите результат своей проверки.")
     app.authorize()
     locks = resources.acquire(t, app.home)
     if not locks:
         raise Block("Дождитесь освобождения рабочего дерева")
     try:
         validate(app.home, t, "accept")
-        validate_candidate(app, t, expected, "held")
+        limits = validate_candidate(app, t, expected, "held")
         step = t["reviewStep"]
+        if "panel" in step:
+            from . import panel
+
+            panel.ensure_reports(app, t, step)
+            if send_back:
+                return panel.decide(app, t, step, note, limits)
+        elif send_back:
+            raise Block("Сейчас нет расхождений рецензентов.")
         pipeline.move(step, "manual", manual=dict(by="owner", note=note))
         t["generation"] += 1
         complete(app, t)
@@ -257,6 +281,12 @@ def public(t):
         checks=proof.get("checks", []),
         conditions={c["id"]: c["name"] for c in review_conditions(t, proof)},
     )
+    if "panel" in step:
+        from . import panel
+
+        result["complete"] = panel.complete(step)
+        result["canReturn"] = bool(step.get("conflict") and step["state"] == "held"
+                                   and result["complete"] and step["round"] < t["reviewer"]["rounds"])
     if step["state"] == "held":
         reason = step.get("reason", "")
         result["messageKey"] = (

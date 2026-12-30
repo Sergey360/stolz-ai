@@ -8,10 +8,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
 
-from . import giga, models
+from . import clients, giga, models
 from .paths import digest, identity
 from .profile import pinned_command, policy, route_disabled
-from .runner import Block, Login, executable
+from .runner import Block, Login
+
+executable = clients.default
 
 
 @dataclass(frozen=True)
@@ -73,7 +75,7 @@ def allowed(p, key, root=None):
             raise Block("Подключение не разрешено для этого проекта")
 
 
-def checked_profile(data, p, root=None):
+def checked_profile(data, p, root=None, store=None):
     key = connection(data).id
     selected = data.get("agentProfile")
     if key not in EXTERNAL:
@@ -91,7 +93,7 @@ def checked_profile(data, p, root=None):
         and re.fullmatch(r"\d+\.\d+\.\d+(?:[-.][\w.-]+)?", selected["version"])
     ):
         raise Block("Проверьте подключение в настройках и сохраните выбор")
-    path = Path(executable(key))
+    path = Path(clients.selected(store, key, executable))
     if (root and path.is_relative_to(Path(root).resolve())) or program(path) != selected["program"]:
         raise Block("Изменилась программа агента. Проверьте подключение заново.")
 
@@ -178,11 +180,13 @@ class SignIn:
         self.key = "login:" + identity.auth
         old = store.setting("login", default=False) if identity == GIGACODE else False
         self.pending = store.setting(self.key, default=old)
+        self.generation = 0
         self.warm = threading.Event()
         self.first = threading.Lock()
 
     def set_pending(self, pending):
         with self.store.mutex:
+            self.generation += 1
             self.warm.clear()
             self.pending = self.store.setting(self.key, pending)
 
@@ -219,9 +223,11 @@ class GigaCode:
 
     def command(self):
         p, _ = policy(self.app.home)
+        if "gigacode" in p["disabled"]:
+            raise Block("Запуск GigaCode запрещён локальной политикой.")
         if p["strict"]:
             return pinned_command(p.get("isolatedAgent"))
-        return self.app.argv or [executable("gigacode")]
+        return self.app.argv or [clients.selected(self.app.store, "gigacode", executable)]
 
     def catalog(self):
         return models.catalog(self.app)
@@ -325,6 +331,7 @@ class Dialog:
 
 class Registry:
     def __init__(self, app):
+        from .claude import Claude
         from .cli_agents import ManagedAgent
         from .codex import Codex
         from .qwen import Qwen
@@ -333,6 +340,7 @@ class Registry:
             GIGACODE.id: GigaCode(app),
             CODEX.id: ManagedAgent(app, CODEX, Codex),
             QWEN.id: ManagedAgent(app, QWEN, Qwen),
+            "claude": Claude(app),
         }
 
     def resolve(self, task):
@@ -348,8 +356,17 @@ class Registry:
         role = "reviewer" if (task.get("reviewStep") or {}).get("state") == "ready" else (
             "planner" if role_calls.needs_plan(task) else "primary"
         )
-        a = teams.member(task, role)
-        if a and a["connection"] == "api":
+        step = task.get("reviewStep") or {}
+        if role == "reviewer" and step.get("panel"):
+            from .panel import next_member
+
+            member = next_member(step)
+            if not member["required"]:
+                return None
+            a = member["role"]
+        else:
+            a = teams.member(task, role)
+        if a and a["connection"] in ("api", "claude"):
             return None
         dest = teams.adapter_data(a) if a else task
         return self.resolve(dest).auth if self.waiting(dest) else None
@@ -360,5 +377,5 @@ class Registry:
     def info(self):
         return [
             dict(adapter.identity.snapshot(), login=adapter.auth.pending)
-            for adapter in self.adapters.values()
+            for adapter in self.adapters.values() if adapter.identity.id in PROFILES
         ]

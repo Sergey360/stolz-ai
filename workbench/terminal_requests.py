@@ -69,6 +69,8 @@ def validate_request(op, data):
 
 
 def submit(app, limits, desc, data, acknowledge):
+    from .directories import get
+
     settings = preferences.get(app.store)
     source = desc["root"]
     # No blind approval of direct tool access or of a different paid recipient.
@@ -85,6 +87,7 @@ def submit(app, limits, desc, data, acknowledge):
             "connectionId": chosen,
             "projectKey": desc["key"],
             "policyVersion": desc["policy"],
+            "directoryRevision": get(app.store, desc["key"])["revision"],
             "settingsRevision": settings["revision"],
         },
         acknowledge=acknowledge,
@@ -96,6 +99,8 @@ def deliver(app, task, op, node, value, acknowledge):
     active = task.get("focus", "")
     require(not node or node == active, "conflict")
     if op == "send":
+        from .routing import recipient_stamp
+
         require(not task.get("question") or not node and conversation.planned(task), "question")
         conversation.enqueue(
             app,
@@ -104,6 +109,7 @@ def deliver(app, task, op, node, value, acknowledge):
                 "node": node,
                 "revision": task["revision"],
                 "text": value,
+                "recipientStamp": recipient_stamp(task),
                 "token": uuid.uuid4().hex,
             },
             acknowledge=acknowledge,

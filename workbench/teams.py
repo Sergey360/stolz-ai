@@ -37,7 +37,10 @@ def get(store):
 
 
 def public(row):
-    return {k: v for k, v in row.items() if k != "grants"}
+    result = {k: v for k, v in row.items() if k != "grants"}
+    result["roles"] = {role: {k: v for k, v in item.items() if k != "authRef"}
+                       for role, item in row["roles"].items()}
+    return result
 
 
 def summary(store):
@@ -59,7 +62,7 @@ def check_role(p, role):
         raise Block("Политика профиля запрещает передачу вопросов.")
 
 
-def resolve(app, value, role, paths):
+def resolve(app, value, role, paths, *, studio=False):
     """Derive identity, capacity group and input classes on the server."""
     p = policy(app.home)[0]
     check_role(p, role)
@@ -83,6 +86,10 @@ def resolve(app, value, role, paths):
             api_profiles.allowed(p, profile["base"], path)
             if profile["projects"].get(project_key) != path:
                 raise Block("Сначала разрешите проект в настройках подключения API.")
+        if profile["protocol"] == "effects" and not studio:
+            raise Block("Подключение звуковых эффектов доступно только в сценариях.")
+        if profile["protocol"] == "messages" or profile.get("billing"):
+            row["authRef"] = app.api_steps.profiles.generation(profile)
         name = api_transport.identifier(choice.get("id", profile["model"]))
         effort = choice.get("effort", "")
         if "effort" in choice and (name != profile["model"] or effort not in profile["efforts"]):
@@ -90,12 +97,14 @@ def resolve(app, value, role, paths):
         row.update(profile=profile["id"], profileRevision=profile["revision"],
                    label=profile["name"], protocol=profile["protocol"], recipient=profile["base"],
                    quota="api:" + digest(profile["base"]), model={"id": name, **({"effort": effort} if effort else {})})
+    elif key == "claude":
+        row.update(app.providers.adapters[key].resolve(value, role, paths, p))
     else:
         identity = providers.connection(adapter_data(value))
         if route_disabled(p, "cli"):
             raise Block("Запуск CLI запрещён локальной политикой.")
         for path in paths.values():
-            providers.checked_profile(adapter_data(value), p, path)
+            providers.checked_profile(adapter_data(value), p, path, app.store)
         row.update(model=models.selection(dict(adapter_data(value), models={"primary": choice}), p)["primary"],
                    label=identity.label, recipient=identity.recipient, quota=identity.quota)
         if key in providers.EXTERNAL:
@@ -220,7 +229,11 @@ def grant(app, task, role):
     feature = task.get("feature") or {}
     path = feature.get("source", task["root"])
     a = member(task, role)
-    if not a or resolve(app, a, role, {key: path}) != a:
+    from .directories import check_recipient, project_paths
+
+    if a:
+        check_recipient(policy(app.home)[0], task, a["connection"])
+    if not a or resolve(app, a, role, {key: path, **project_paths(task)}) != a:
         raise Block(STALE)
     if a["connection"] == "api":
         profile = app.api_steps.profiles.get(a["profile"], a["profileRevision"])
@@ -237,4 +250,4 @@ def task_view(task):
 
 def presentation(a):
     return {key: a[key] for key in ("connection", "label", "recipient", "protocol", "model",
-                                     "budget", "inputs", "features") if key in a}
+                                     "budget", "inputs", "features", "operation", "billing", "videoCancel") if key in a}

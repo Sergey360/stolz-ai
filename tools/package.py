@@ -2,6 +2,7 @@
 
 import argparse
 import io
+import re
 import subprocess
 import sys
 import tarfile
@@ -88,14 +89,28 @@ def core(product):
     return pyz
 
 
-def common(product):
-    yield product.app, (product.dist / product.app).read_bytes()
+def portable_documents(product):
+    """Relocate local links without shipping source-only examples or developer files."""
     for name, path in documents(product, ROOT):
         data = path.read_bytes()
-        if name == "README.md" and not product.standalone:
-            # The setup guides sit beside this page in the portable folder.
-            data = data.replace(b"](../", b"](")
+        if not product.standalone:
+            if name == "README.md":
+                data = data.replace(b"](../", b"](")
+            elif name == "update.md":
+                data = data.replace(b"](../SHARING.md)", b"](guide.md#sharing)")
+            elif name == "guide.md":
+                # Both references describe material in the separate source archive.
+                data = re.sub(
+                    r"(?<!!)\[([^\]\n]+)\]\(\.\./(SHARING\.md|ADAPTERS\.md)(?:#claude-isolation)?\)",
+                    r"\1 (`\2` в архиве исходников)",
+                    data.decode("utf-8"),
+                ).encode("utf-8")
         yield name, data
+
+
+def common(product):
+    yield product.app, (product.dist / product.app).read_bytes()
+    yield from portable_documents(product)
 
 
 def windows_scripts(product):

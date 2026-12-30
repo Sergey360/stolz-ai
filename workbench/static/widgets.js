@@ -161,7 +161,9 @@ export async function api(name, payload = {}) {
       language() === "ru" && body.error
         ? body.error
         : l(Object.hasOwn(catalog, key) ? key : "error_operation");
-    throw Object.assign(Error(message), { code: body.code });
+    const marker = language()==="en" && body.code?.startsWith("share")
+      ? body.error?.match(/ ((?:card|[ps]\d{1,2})(?:\.[a-zA-Z]+)?)\.$/)?.[1] : "";
+    throw Object.assign(Error(marker ? message+" · "+marker : message), { code: body.code });
   }
   return body;
 }

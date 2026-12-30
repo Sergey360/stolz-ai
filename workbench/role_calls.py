@@ -3,7 +3,7 @@
 import time
 import uuid
 
-from . import api_transport, conversation, questions, teams, turns
+from . import api_transport, conversation, provider_budget, questions, teams, turns
 from .giga import wire
 from .paths import Block, clean, digest
 from .profile import validate
@@ -19,12 +19,27 @@ def used(task, role):
 
 def preflight(app, task, role):
     a = teams.grant(app, task, role)
+    if not a and role == "primary":
+        a = (task.get("routing") or {}).get("author")
     if a and used(task, role) >= a["budget"]:
         raise Block("Исчерпан лимит обращений для этой роли.")
     return a
 
 
 def author_send(app, task):
+    from . import operations, routing
+
+    if task.get("routing"):
+        validate(app.home, task)
+        operations.check_snapshot(task)
+    routing.grant_author(app, task)
+    step = task.get("reviewStep") or {}
+    if step.get("state") == "returned" and step.get("panel"):
+        from .panel import validated
+
+        for member, report in zip(step["panel"], step["reports"]):
+            if report.get("output"):
+                validated(app, task, member)
     a = preflight(app, task, "primary")
     if not a:
         return
@@ -63,8 +78,29 @@ def text_call(app, a, prompt, check, timeout, claim, *, token=None, content=None
     if a["connection"] != "api":
         if content is not None:
             raise Block("Это подключение принимает только текст.")
-        provider = app.providers.resolve(teams.adapter_data(a))
-        result, actual = provider.evaluate(a, prompt, check, timeout, claim)
+        if a["connection"] == "claude":
+            reservation = "role:" + (token or uuid.uuid4().hex)
+            pool = a.get("billing") if not (token or "").startswith("studio_") else None
+
+            def before(sid):
+                with app.store.mutex:
+                    check()
+                    provider_budget.claim(app.store, pool, reservation, lambda: claim(sid))
+
+            adapter = app.providers.adapters["claude"]
+            try:
+                result, actual = adapter.send(a, prompt, check, time.monotonic() + timeout, before)
+            except Exception:
+                if pool:
+                    with app.store.mutex, app.store.db as db:
+                        provider_budget.interrupted(db, reservation)
+                raise
+            if pool:
+                with app.store.mutex, app.store.db as db:
+                    provider_budget.settle(db, reservation)
+        else:
+            provider = app.providers.resolve(teams.adapter_data(a))
+            result, actual = provider.evaluate(a, prompt, check, timeout, claim)
     else:
         token = token or uuid.uuid4().hex
         service = app.api_steps
@@ -98,11 +134,15 @@ def text_call(app, a, prompt, check, timeout, claim, *, token=None, content=None
                 secret = profiles.credential(fresh)
                 if profiles.contains_key(body, secret):
                     raise Block("Уберите ключ из передаваемых материалов.")
-                claim(None)
+                pool = None if token.startswith("studio_") else fresh.get("billing")
+                provider_budget.claim(app.store, pool, "role:" + token, lambda: claim(None))
                 return secret
         try:
             options = {"attachments": True} if content else {}
             response = call.request(row["base"], protocol, body, authorize, seconds=timeout, **options)
+            if row.get("billing") and not token.startswith("studio_"):
+                with app.store.mutex, app.store.db as db:
+                    provider_budget.settle(db, "role:" + token, call.usage)
             result = response["image" if protocol == "images" else "text"]
             actual = {key: response[src] for key, src in (
                 ("id", "reportedModel"), ("effort", "reportedEffort")) if response.get(src)}
@@ -111,10 +151,16 @@ def text_call(app, a, prompt, check, timeout, claim, *, token=None, content=None
         except api_transport.Refused as exc:
             if exc.code in ("server", "network"):
                 raise Block(UNKNOWN) from None
+            if row.get("billing") and not token.startswith("studio_"):
+                with app.store.mutex, app.store.db as db:
+                    provider_budget.settle(db, "role:" + token, call.usage)
             raise Block("Модель по API не смогла выполнить шаг (" + exc.code + ").") from None
         finally:
             with app.store.mutex:
                 service.calls.pop(token, None)
+                if row.get("billing") and not token.startswith("studio_"):
+                    with app.store.db as db:
+                        provider_budget.interrupted(db, "role:" + token)
     verify_model(a["model"], actual)
     check()
     if app.api_steps.profiles.contains_key(result):
@@ -123,15 +169,23 @@ def text_call(app, a, prompt, check, timeout, claim, *, token=None, content=None
             else clean(result, 32000)), actual
 
 
-def attempt(app, task, role, prompt, check, timeout, *, before=None, after=None):
+def attempt(app, task, role, prompt, check, timeout, *, before=None, after=None, resolve=None):
     """Persist the attempt and session owner together. Never retain the input packet."""
+    def authorized():
+        if resolve is None:
+            return preflight(app, task, role)
+        participant = resolve()
+        if used(task, role) >= participant["budget"]:
+            raise Block("Исчерпан лимит обращений рецензента.")
+        return participant
+
     store = app.store
     token = uuid.uuid4().hex
     item = dict(id=token, role=role, state="prepared", version=digest(prompt),
                 revision=task["revision"], node=task.get("focus", ""), step=task["steps"])
     with store.mutex:
         check()
-        a = preflight(app, task, role)
+        a = authorized()
         if app.api_steps.profiles.contains_key(prompt):
             raise Block("Уберите ключ из передаваемых материалов.")
         clean(prompt, 150000)
@@ -143,14 +197,14 @@ def attempt(app, task, role, prompt, check, timeout, *, before=None, after=None)
     def claim(sid):
         with store.mutex:
             guard()
-            if item["state"] != "prepared" or preflight(app, task, role) != a:
+            if item["state"] != "prepared" or authorized() != a:
                 raise Block(teams.STALE)
             validate(app.home, task)
             conversation.boundary(app, task)
             mutation = claim_session(store, task, sid, role + ":" + token) if sid is not None else None
             if before:
                 before()
-            item.update(at=time.time(), state="sending")
+            item.update(at=time.time(), state="sending", step=task["steps"])
             task.setdefault("roleAttempts", []).append(item)
             turns.phase(task, "sending")
             store.save(task, "intent", "Подготовлена передача · " + a["label"], mutation=mutation)
@@ -159,14 +213,15 @@ def attempt(app, task, role, prompt, check, timeout, *, before=None, after=None)
         with store.mutex:
             guard()
             conversation.boundary(app, task)
-            if item["state"] != "sending" or teams.grant(app, task, role) != a:
+            active = resolve() if resolve is not None else teams.grant(app, task, role)
+            if item["state"] != "sending" or active != a:
                 raise Block(teams.STALE)
             validate(app.home, task)
             if after:
                 after()
             item.update(state="received", model=model)
             task.setdefault("appliedModels", {})[role] = model
-            if role in ("planner", "delegate", "reviewer"):
+            if resolve is None and role in ("planner", "delegate", "reviewer"):
                 sources = task.setdefault("roleSources", [])
                 if role not in sources:
                     sources.append(role)

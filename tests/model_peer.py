@@ -61,7 +61,14 @@ while True:
     )
 
 assert obj["session_id"] == sid and obj["parent_tool_use_id"] is None
-prompt = json.loads(obj["message"]["content"].rsplit("\n", 1)[1])
+if mode == "readiness":
+    assert not os.listdir() and not resume and not native
+    assert obj["message"]["content"] == (
+        'This is a connection test. Do not use any tools.\nReply with exactly {"status":"STOLZ_OK"}.'
+    )
+    prompt = {"recent": []}
+else:
+    prompt = json.loads(obj["message"]["content"].rsplit("\n", 1)[1])
 is_delegate = "questions" in prompt
 expected = ("pro", "high") if is_delegate and mode != "inherit" else ("fast", "low")
 assert (model, effort) == (expected[0], None if mode == "no-effort" else expected[1])

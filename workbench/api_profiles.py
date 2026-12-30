@@ -4,10 +4,11 @@ import json
 import os
 import re
 import uuid
+from pathlib import Path
 
-from . import api_transport as transport
+from . import api_transport as transport, provider_budget, studio_actions as ops
 from .materials import FEATURES
-from .paths import Block, clean, identity
+from .paths import Block, clean, digest, identity
 from .preferences import describe, project_key
 from .profile import policy, project
 
@@ -39,7 +40,17 @@ def grant(home, t, recipient):
     if (key != project_key(path, feature.get("sourceId", t["root_id"]))
             or recipient["projects"].get(key) != str(root)):
         raise Block("Для этого проекта передача в выбранный API запрещена.")
-    allowed(policy(home)[0], recipient["base"], str(root))
+    from .directories import project_paths
+
+    limits = policy(home)[0]
+    allowed(limits, recipient["base"], str(root))
+    for other, path in project_paths(t).items():
+        if recipient["projects"].get(other) != path:
+            raise Block("Проверьте разрешения API для дополнительных папок проекта.")
+        allowed(limits, recipient["base"], path)
+        for child in limits.get("apiAllowed", {}):
+            if Path(child).resolve().is_relative_to(path):
+                allowed(limits, recipient["base"], child)
     return key
 
 
@@ -59,6 +70,8 @@ class Profiles:
         self.store = store
         self.variables = os.environ if variables is None else variables
         self.keys = {}
+        provider_budget.initialize(store.db)
+        ops.initialize(store.db)
 
     def read(self):
         return self.store.setting(STORE_KEY, default={})
@@ -85,13 +98,26 @@ class Profiles:
             raise Block("Укажите ключ выбранного подключения API.")
         return value
 
+    def generation(self, row):
+        # Only the local store uses this binding. No key or fingerprint is exported to a template.
+        return digest(json.dumps([row["id"], row["revision"], row["base"], row["protocol"],
+                                  row["model"], self.credential(row)], ensure_ascii=True))
+
+    def evidence(self, row, action):
+        return ops.proof(self.store.db, row, action, self.generation(row))
+
     def public(self, row):
         try:
             self.credential(row)
             ready = True
         except Block:
             ready = False
-        return dict(row, ready=ready)
+        result = dict(row, ready=ready)
+        if row.get("actions"):
+            result["verified"] = {a: proof for a in row["actions"] if ready and (proof := self.evidence(row, a))}
+        if row.get("billing"):
+            result["balance"] = provider_budget.view(self.store.db, row["billing"])
+        return result
 
     def get(self, key, revision):
         row = self.read().get(key)
@@ -122,7 +148,7 @@ class Profiles:
         allowed(limits, base)
         auth = data["auth"]
         protocol = data["protocol"]
-        if auth not in ("memory", "env", "none") or protocol not in ("chat", "responses"):
+        if auth not in ("memory", "env", "none") or protocol not in ("chat", "responses", "messages", "effects"):
             raise Block("Выберите формат API и способ входа.")
         inputs = data.get("roots", [])
         if not isinstance(inputs, list) or len(inputs) > 200:
@@ -133,7 +159,13 @@ class Profiles:
             allowed(limits, base, folder["root"])
             roots[folder["key"]] = folder["root"]
         model = transport.identifier(data["model"]) if data.get("model", "") != "" else ""
+        actions = ops.validate_profile(protocol, data.get("actions", []), model)
+        billing = provider_budget.config(data.get("billing"), [v for v in profiles.values() if v != old])
         features = data.get("features", [])
+        if protocol in ("messages", "effects") and features:
+            raise Block(ops.INVALID)
+        if protocol == "effects" and (not actions or data.get("efforts")):
+            raise Block(ops.INVALID)
         if (not isinstance(features, list) or len(features) > len(FEATURES)
                 or any(k not in FEATURES for k in features) or features and not model):
             raise Block("Укажите модель и проверьте форматы подключения.")
@@ -155,11 +187,18 @@ class Profiles:
         if supplied and (auth != "memory" or not valid_key(supplied)):
             raise Block("Проверьте ключ и способ входа.")
         if (not supplied and auth == "memory" and old and old["base"] == base
+                and (old["protocol"] == protocol or {old["protocol"], protocol} == {"chat", "responses"})
                 and old["auth"] == auth and data.get("forget") is not True):
             supplied = self.keys.get(key)
         row = dict(id=key, revision=old["revision"] + 1 if old else 1, name=name, base=base,
                    auth=auth, variable=variable, protocol=protocol, model=model, efforts=efforts,
                    effort=effort, projects=roots, standalone=data.get("standalone") is True)
+        if actions:
+            row["actions"] = actions
+        if data.get("videoCancel") is True and set(actions).intersection(ops.LONG):
+            row["videoCancel"] = True
+        if billing:
+            row["billing"] = billing
         if features:
             row["features"] = sorted(set(features))
         value = supplied if auth == "memory" else self.variables.get(variable) if auth == "env" else None

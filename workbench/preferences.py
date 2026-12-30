@@ -66,7 +66,7 @@ def compare(current, value):
         raise Block("Параметры изменились в другом окне. Обновите данные.")
 
 
-def validate(config, p):
+def validate(config, p, store=None):
     if config["language"] not in ("ru", "en"):
         raise Block("Язык интерфейса недоступен")
     if type(config["width"]) is not int or not 232 <= config["width"] <= 580:
@@ -87,7 +87,7 @@ def validate(config, p):
         )
     ):
         raise Block("Недоступен выбранный ответчик")
-    providers.checked_profile(config, p)
+    providers.checked_profile(config, p, store=store)
     models.selection(config, p)
     models.reviewer(config, p)
 
@@ -111,7 +111,7 @@ def update(store, data):
         if set(patch) <= {"language", "width", "scale"}:
             validate({**DEFAULTS, **patch}, {"disabled": []})
         else:
-            validate(updated, policy(store.home)[0])
+            validate(updated, policy(store.home)[0], store)
         if "language" in patch:
             updated.pop("languageFallback", None)
         stored = {
@@ -228,7 +228,7 @@ def prepare(store, data):
                     )
                 },
             },
-            policy(store.home)[0],
+            policy(store.home)[0], store,
         )
     data["window"] = window_policy(data.get("window", saved["window"]))
     data.setdefault("split", "manual")
@@ -238,7 +238,7 @@ def prepare(store, data):
     if chosen.id in providers.EXTERNAL:
         if "settingsRevision" not in data or data.get("connectionId") != chosen.id:
             raise Block("Подтвердите исполнителя и проект перед запуском")
-        providers.checked_profile(data, policy(store.home)[0], data["root"])
+        providers.checked_profile(data, policy(store.home)[0], data["root"], store)
     reviewer = models.reviewer(data, policy(store.home)[0])
     if data["mode"] not in ("agent", "code"):
         reviewer["enabled"] = False

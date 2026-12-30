@@ -12,6 +12,7 @@ pub struct Options {
     pub existing: bool,
     pub indicator: bool,
     pub profile: String,
+    pub identity: String,
     pub smoke: bool,
     #[cfg(feature = "lab")]
     pub lab: Option<PathBuf>,
@@ -108,7 +109,8 @@ impl Link {
         if std::env::var("STOLZ_GUI_RENDERER").as_deref() == Ok("auto")
             && std::env::var("VK_LOADER_DRIVERS_DISABLE").as_deref() == Ok("lvp_icd*")
         {
-            cmd.env_remove("VK_LOADER_DRIVERS_DISABLE").env_remove("STOLZ_GUI_RENDERER");
+            cmd.env_remove("VK_LOADER_DRIVERS_DISABLE")
+                .env_remove("STOLZ_GUI_RENDERER");
         }
         cmd.arg("--window-io")
             .current_dir(&resources)
@@ -117,6 +119,9 @@ impl Link {
             .stderr(Stdio::null());
         if let Some(home) = &options.home {
             cmd.arg("--home").arg(home);
+        }
+        if !options.identity.is_empty() {
+            cmd.arg("--profile-id").arg(&options.identity);
         }
         if options.indicator {
             cmd.arg("--indicator");

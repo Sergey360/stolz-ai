@@ -74,6 +74,7 @@ class Offline(unittest.TestCase):
         for argv, data, expected in (
             (["new"], {"goal": "first\nsecond"}, ("new", {"goal": "first\nsecond"})),
             (["show", "task"], {}, ("state", {"id": "task"})),
+            (["show", "providers"], {}, ("state", {"id": "providers"})),
             (
                 ["answer", "tui"],
                 answer,
@@ -105,6 +106,7 @@ class Offline(unittest.TestCase):
             ["api"],
             ["show", "task"],
             ["--home=tui", "profile"],
+            ["--home", "providers", "start"],
         ):
             self.assertIsNone(terminal.entry(args))
 
@@ -129,6 +131,9 @@ class Offline(unittest.TestCase):
         proc = launch(self.home, "task", "answer", "--help")
         self.assertEqual(proc.returncode, 0)
         self.assertIn("question.id", proc.stdout.decode())
+        proc = launch(self.home, "providers", "--help")
+        self.assertEqual((proc.returncode, proc.stderr), (0, b""))
+        self.assertIn("stolz providers --json", proc.stdout.decode())
         self.assertFalse(self.home.exists())
 
     def test_never_prompt_or_connect_without_request_id(self):
@@ -211,6 +216,35 @@ class ServiceCase(unittest.TestCase):
 
 
 class Reading(ServiceCase):
+    def test_all_supported_connections_still_reject_unknown_identifiers(self):
+        from workbench.terminal_protocol import Fault, projected
+
+        names = ["gigacode", "codex", "qwen", "claude", *(f"api-{i+1}" for i in range(32))]
+        entries = [dict(connection=n, status="found", login=False, running=False, canCheck=False)
+                   for n in names]
+        listing = dict(version=1, ttl=900, entries=entries)
+        self.assertEqual(len(projected("providers", listing)["entries"]), len(names))
+        for name in ("api-33", "claude-local", "api-1/secret"):
+            entries[-1]["connection"] = name
+            with self.assertRaises(Fault):
+                projected("providers", listing)
+
+    def test_connections_without_secret_or_client_execution(self):
+        self.app.api_steps.profiles.save(dict(name="private-label", model="private-model",
+            base="https://models.invalid/v1", auth="memory", credential="secret-test", protocol="chat"))
+        record = launch(self.home, "providers", "--json")
+        self.assertEqual((record.returncode, record.stderr), (0, b""))
+        payload = json.loads(record.stdout)
+        self.assertEqual((payload["schemaVersion"], payload["ok"]), (1, True))
+        result = payload["data"]
+        self.assertIn("api-1", [i["connection"] for i in result["entries"]])
+        self.assertIn("claude", [i["connection"] for i in result["entries"]])
+        code, out, err = cli("--home", str(self.home), "providers", "--lang", "en")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Connections", out)
+        for label in ("private-label", "models.invalid", "secret-test", "private-model", str(self.home)):
+            self.assertNotIn(label, out + json.dumps(result))
+
     def test_real_process_and_hidden_fields(self):
         from workbench.preferences import navigate
 

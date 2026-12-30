@@ -1,3 +1,4 @@
+import { connections, describeConnection } from "./readiness.js";
 import { apiSettings } from "./api-models.js";
 import { teamSettings } from "./teams.js";
 import { l, language, number, date, available } from "./locale.js";
@@ -104,7 +105,9 @@ function connectionForm() {
   const choices = (state.services.connections || []).map((row) => [row.id, row.label]);
   const key = draft.connectionId || "gigacode";
   const selector = field(l("agentConnection"),
-    select("connectionId", [...choices, ["manual", l("manual")]], key));
+    select("connectionId", [...choices, ["manual", l("manual")]], key)) +
+    (key === "manual" ? "" : '<p class="small" id="rdConnection" role="status"></p>' +
+      (once ? "" : button("settingsTab", l("rdConnections"), "sliders", "linkLine", "data-tab=rdConnections")));
   if (managed(draft)) {
     const recipient = draft.agentProfile;
     return selector +
@@ -354,7 +357,8 @@ function capture() {
   } else if (tab === "window") draft.window = readWindow();
 }
 function render() {
-  const pages = once ? ["general", "roles", "window"] : ["general", "roles", "teams", "apiModels", "window", "runtime"];
+  const pages = once ? ["general", "roles", "window"] : ["general", "rdConnections", "roles", "teams", "apiModels", "window", "runtime"];
+  if (tab === "rdConnections") return connections(tabs(pages));
   if (tab === "apiModels") return apiSettings(tabs(pages));
   if (tab === "teams") return teamSettings(tabs(pages));
   dialog(
@@ -365,6 +369,7 @@ function render() {
       button("saveSettings", l(once ? "apply" : "save"), "check", "mainButton"),
     "settings",
   );
+  if (tab === "general") describeConnection(draft.connectionId || "gigacode");
   for (const name of ["connectionId", "route", "answerBy", "primaryModel", "delegateModel", "reviewEnabled", "reviewAgentModel"]) {
     const sel = $("#" + name);
     if (sel)
@@ -386,7 +391,8 @@ export function settings(forTask = false, page = "general") {
 hooks.relabel = () => {
   const modal = $("#modal");
   if (!modal.open) return;
-  if (["confirm", "api", "team"].includes(modal.dataset.kind)) {
+  if (modal.dataset.kind === "initiatives") return hooks.initiativeRelabel();
+  if (["confirm", "api", "team", "readiness", "bootstrap"].includes(modal.dataset.kind)) {
     // Closing a safety prompt is preferable to keeping a stale consent action live.
     delete actions.confirm;
     close();
@@ -406,6 +412,24 @@ hooks.relabel = () => {
 };
 hooks.teamOptions = () => settings(false, "teams");
 actions.apiOptions = () => settings(false, "apiModels");
+actions.connections = () => settings(false, "rdConnections");
+actions.rdAdd = () => {
+  tab = "apiModels";
+  render();
+};
+hooks.selectCLI = (key, verified) => {
+  if (key !== draft.connectionId) {
+    draft.route = "cli";
+    draft.models = { primary: {}, delegate: "inherit" };
+    draft.reviewer.model = "inherit";
+  }
+  draft.connectionId = key;
+  draft.agentProfile = verified.profile || null;
+  models = verified.models;
+  tab = "general";
+  render();
+  $("#connectionId").focus();
+};
 actions.settingsTab = (el) => {
   capture();
   tab = el.dataset.tab;
@@ -507,6 +531,8 @@ actions.resetSettings = () => {
   hooks.form();
 };
 actions.stop = async () => {
+  // A missing safety explanation must disable confirmation even while discovery is running.
+  if (!available("shutdown", "shutdownHelp")) return confirm("shutdown", "", null);
   await api("can-stop");
   confirm(
     "shutdown",

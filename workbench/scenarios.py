@@ -6,7 +6,9 @@ import threading
 import time
 
 from . import api_steps, blueprints as bp, profile, scenario_calls as calls, scenario_store as repo, teams
-from . import material_transfer, materials as mat, scenario_versions, studio_files
+from . import initiative_queue, material_transfer, materials as mat, scenario_versions, studio_files
+from . import provider_budget, studio_actions as ops, studio_exchange as exchange, studio_remote, studio_trials
+from . import studio_origins as origins, studio_sharing
 from .paths import Block, clean, digest
 
 BUSY = "В задаче уже есть незавершённый сценарий."
@@ -24,8 +26,10 @@ def request_id(data):
     return value
 
 
-def preview(app, data):
+def preview(app, data, *, trial=False):
     plan = bp.blueprint(data["plan"])
+    db = app.store.db
+    ref = repo.reference(db, data, "plan", plan)
     bindings = bp.bindings(data["bindings"])
     repo.safe(app, [plan, bindings])
     rows = {r["id"]: r for r in plan["steps"] if r["enabled"]}
@@ -33,14 +37,19 @@ def preview(app, data):
         raise Block("В профиле остались назначения удалённых шагов.")
     target = bp.target(app, data.get("target"))
     limits, stamp = bp.authority(app, target)
+    shared = origins.review(db, ref, plan, limits)
     limit = teams.limit(data.get("limit", limits["maxSteps"]), limits["maxSteps"])
     errors = bp.issues(plan)
-    assignments = {}
+    assignments, balances, groups = {}, {}, {}
     total = 0
     for ident, row in rows.items():
         total += row["mode"] in ("api", "agent", "author")
         try:
-            a = bp.resolve(app, target, row, bindings["members"].get(ident), limits)
+            a = bp.resolve(app, target, row, bindings["members"].get(ident), limits, trial=trial)
+            if settings := a.get("billing"):
+                group = settings["group"]
+                groups[group] = groups.get(group, 0) + 1
+                balances[ident] = provider_budget.check(app.store.db, settings, groups[group])
             assignments[ident] = a
         except Block as exc:
             errors.append(dict(step=ident, code="assignment", reason=str(exc)))
@@ -65,20 +74,28 @@ def preview(app, data):
             errors.extend(mat.format_issues(row, [available[k] for k in row["needs"]], entry.get("features", [])))
             try:
                 material_transfer.check(row, entry, [files[k] for k in row["needs"] if k in files])
+                if row.get("operation") in ops.NEW and row["mode"] == "api":
+                    exchange.check_space(app, {"materials": files}, row)
             except Block as exc:
                 errors.append(dict(step=ident, code="inputType", reason=str(exc)))
     if errors:
         return None, dict(issues=errors)
-    db = app.store.db
-    config = dict(plan=plan, bindings=bindings, planRef=repo.reference(db, data, "plan", plan),
+    config = dict(plan=plan, bindings=bindings, planRef=ref,
                   bindingsRef=repo.reference(db, data, "bindings", bindings), assignments=assignments,
                   policy=stamp, limit=limit, owner=bp.owner(target), task=target["id"] if target else None)
-    proof = seal([config, inputs, app.store.epoch])
+    if shared:
+        config["share"] = shared
+    if trial:
+        config["trial"] = True
+    proof = seal([config, inputs, app.store.epoch, balances])
     recipients = {k: teams.presentation(v) for k, v in assignments.items()}
-    return config, dict(issues=[], recipients=recipients, seal=proof, calls=total, limit=limit, inputs=files)
+    result = dict(issues=[], recipients=recipients, seal=proof, calls=total, limit=limit, inputs=files, balances=balances)
+    if shared:
+        result["review"] = shared["actions"]
+    return config, result
 
 
-def start(app, data):
+def start(app, data, *, trial=False, ticket=None):
     db = app.store.db
     request = request_id(data)
     if data.get("confirmed") is not True:
@@ -88,9 +105,10 @@ def start(app, data):
         if prior["seal"] != data.get("seal") or prior["requestBody"] != seal(data):
             raise Block(repo.CHANGED)
         return repo.describe(prior)
-    config, proof = preview(app, data)
+    config, proof = preview(app, data, trial=trial)
     if not config or proof["seal"] != data.get("seal"):
         raise Block(CONFIRM)
+    origins.approve(config, data)
     if config["task"] and db.execute(
             "SELECT 1 FROM scenario_runs WHERE task=? AND state NOT IN ('done','stopped') LIMIT 1",
             (config["task"],)).fetchone():
@@ -98,6 +116,8 @@ def start(app, data):
     run = dict(**config, id=request, rev=0, seal=proof["seal"], requestBody=seal(data),
                recipients=proof["recipients"], attempts=[], materials={}, selected={}, feedback={}, pendingApproval={},
                pause=False, calls=0)
+    if trial:
+        run["trialTicket"] = ticket
     inputs = [repo.attach(run, row["id"], studio_files.owner_value(
         app, row["type"], data["values"][row["id"]]), {}, "owner") for row in run["plan"]["inputs"]]
     repo.advance(run)
@@ -110,6 +130,9 @@ def fail(app, run, exc):
     from .engine import safe_error
 
     item = run["attempts"][-1] if run["attempts"] else None
+    if item and item.get("remote") and run["state"] in ("sending", *studio_remote.ACTIVE):
+        studio_remote.failed(app, run, exc)
+        return
     unclear = run["state"] in ("sending", "author")
     state = "unknown" if unclear else "blocked"
     if item and item["state"] in ("intent", "sending", "queued"):
@@ -121,10 +144,27 @@ def fail(app, run, exc):
     repo.save(app, run)
 
 
+def check_shutdown(app):
+    # A standalone run can be between workers or waiting for the user.
+    if app.store.db.execute(
+            "SELECT 1 FROM scenario_runs WHERE state NOT IN ('done','stopped') LIMIT 1").fetchone():
+        raise Block("Завершите или остановите сценарий. Проверьте незавершённые запросы у поставщика.")
+
+
+def cleanup(app):
+    app.share_views.clear()
+    studio_files.expire(app, all_files=True)
+
+
 def recover(app):
     app.staging = {}
+    app.studio_trials = {}
+    app.share_views = {}
     db = app.store.db
     repo.initialize(db)
+    rows = db.execute("SELECT id FROM scenario_runs WHERE state IN ('remote','polling')").fetchall()
+    for (rid,) in rows:
+        studio_remote.recover(app, repo.read(db, rid))
     rows = db.execute("SELECT id FROM scenario_runs WHERE state IN ('intent','sending')").fetchall()
     for (rid,) in rows:
         run = repo.read(db, rid)
@@ -138,11 +178,14 @@ def recover(app):
 
 def execute(app, run, row, item, limits, slot):
     try:
-        calls.invoke(app, run, row, item, limits)
+        if run["state"] == "polling":
+            studio_remote.transfer(app, run, row, item, limits)
+        else:
+            calls.invoke(app, run, row, item, limits)
     except Exception as exc:
         with app.store.mutex:
             fresh = repo.read(app.store.db, run["id"])
-            if (fresh["state"] in ("intent", "sending")
+            if (fresh["state"] in ("intent", "sending", "polling")
                     and fresh["attempts"][-1]["id"] == item["id"]):
                 fail(app, fresh, exc)
     finally:
@@ -154,9 +197,11 @@ def execute(app, run, row, item, limits, slot):
 def dispatch(app, threads):
     """Called under the same mutex as Engine._reserve. At most one step per run per pass."""
     db = app.store.db
+    studio_sharing.expire(app)
+    studio_trials.expire(app)
     studio_files.expire(app)
     pending = db.execute(
-        "SELECT id,task,state FROM scenario_runs WHERE state IN ('ready','author') ORDER BY changed"
+        "SELECT id,task,state FROM scenario_runs WHERE state IN ('ready','author','remote') ORDER BY changed"
     ).fetchall()
     for rid, task_id, state in pending:
         slot = task_id or "studio:" + rid
@@ -171,10 +216,19 @@ def dispatch(app, threads):
                 continue
             if len(app.active) >= app.limits()[0]:
                 continue
-            task, limits, row, a, uses = calls.ready(app, run)
-            if row["mode"] == "api" and len(app.api_steps.calls) >= api_steps.MAX_CALLS:
-                continue
-            item = calls.attempt(run, row, a, uses)
+            if state == "remote":
+                job = studio_remote.receipt(run)
+                if (time.time() < job["next"] and time.time() >= job["created"]
+                        or len(app.api_steps.calls) >= api_steps.MAX_CALLS):
+                    continue
+                row, item, limits = studio_remote.prepare(app, run)
+            else:
+                if task_id:
+                    initiative_queue.auxiliary(app, app.store.get(task_id))
+                task, limits, row, a, uses = calls.ready(app, run)
+                if row["mode"] == "api" and len(app.api_steps.calls) >= api_steps.MAX_CALLS:
+                    continue
+                item = calls.attempt(run, row, a, uses)
             if row["mode"] == "author":
                 calls.enqueue(app, run, task, row, item)
             elif row["mode"] == "tool":
@@ -182,8 +236,9 @@ def dispatch(app, threads):
                 result = repo.accept(run, row, item, value)
                 repo.save(app, run, [result])
             else:
-                run["state"] = "intent"
-                repo.save(app, run)
+                if state != "remote":
+                    run["state"] = "intent"
+                    repo.save(app, run)
                 thread = threading.Thread(target=execute, daemon=True, name="studio-" + rid[:8],
                                           args=(app, run, row, item, limits, slot))
                 app.active[slot] = next(i for i in range(1, 6) if i not in app.active.values())
@@ -226,6 +281,11 @@ def control(app, data):
         raise Block(repo.CHANGED)
     action, state = data["action"], run["state"]
     additions = []
+    mutation = None
+    if run.get("trial") and (action in ("select", "replace", "provide", "choice", "reassign", "return")
+                              or action == "resolve" and data.get("value")
+                              or action == "resume" and run["calls"]):
+        raise Block(studio_trials.LOCKED)
     if (action in ("select", "replace", "return") and state == "done" and run["task"]
             and app.store.db.execute(
                 "SELECT 1 FROM scenario_runs WHERE task=? AND state NOT IN ('done','stopped') LIMIT 1",
@@ -233,6 +293,8 @@ def control(app, data):
         raise Block(BUSY)
     if action in ("replace", "select", "access"):
         additions = scenario_versions.revise(app, run, data)
+    elif state in studio_remote.ACTIVE or state == "sending" and run["attempts"][-1].get("remote"):
+        studio_remote.control(app, run, data)
     elif action == "pause" and state in ("ready", "author", "sending", "intent"):
         if state == "ready":
             run["state"] = "paused"
@@ -248,6 +310,8 @@ def control(app, data):
     elif action == "approve" and state == "approval":
         task, limits = calls.live(app, run)
         calls.sources(app, run, {run["step"]: run["selected"][run["step"]]}, task, limits)
+        if run.get("trial"):
+            mutation = studio_trials.approved(app, run)
         if run["pendingApproval"].pop(run["step"], None) != run["selected"][run["step"]]:
             raise Block(repo.CHANGED)
         repo.advance(run, hold=run["pause"])
@@ -263,7 +327,9 @@ def control(app, data):
             meta = run["materials"][ref]
             if meta["type"] != row["type"]:
                 raise Block(mat.INVALID)
-            attrs = {k: meta[k] for k in ("name", "mime", "type", "width", "height") if k in meta}
+            attrs = {k: meta[k] for k in (
+                "name", "mime", "type", "width", "height", "durationMs", "codec", "frames",
+                "sound", "sampleRate", "channels", "metadata") if k in meta}
             value = mat.Value(repo.load_material(app.store.db, run, ref), attrs)
             studio_files.safe(app, value)
             item["chosen"] = ref
@@ -296,7 +362,13 @@ def control(app, data):
         item = run["attempts"][-1]
         item["resolution"] = clean(data.get("note"), 1000)
         repo.safe(app, item["resolution"])
-        if item["mode"] == "author":
+        if item.get("remote") and data.get("value") and (item["remote"].get("stop") or item.get("superseded")):
+            raise Block(repo.CHANGED)
+        if item.get("remote"):
+            item["remote"]["expense"] = "spent"
+        if (item["mode"] == "author" or run.get("trial")
+                or item.get("remote") and (item["remote"].get("stop") or item.get("superseded"))):
+            item["state"] = "reconciled"
             run.update(state="stopped", reason="")
         elif item.get("superseded"):
             if data.get("value"):
@@ -316,24 +388,29 @@ def control(app, data):
             run.update(state="paused", reason="")
     else:
         raise Block(repo.CHANGED)
-    repo.save(app, run, additions)
+    repo.save(app, run, additions, mutation=mutation)
     if additions:
         studio_files.release(app, [data.get("value")])
     return repo.describe(run)
 
 
 def handle(app, method, data):
+    if method == "studio-part":
+        return studio_files.upload(app, data)
     with app.store.mutex:
         app.authorize()
         db = app.store.db
-        if method == "studio-part":
-            bp.authority(app, None)
-            return studio_files.part(app, data)
+        if method.startswith("studio-share-"):
+            return studio_sharing.handle(app, method[13:], data)
         if method == "studio-release":
             studio_files.release(app, [data])
             return dict(ok=True)
+        if method == "studio-trial-preview":
+            return studio_trials.prepare(app, data)
+        if method == "studio-trial":
+            return studio_trials.begin(app, data)
         if method == "studio-list":
-            return dict(library=repo.library(db), runs=repo.recent(db, data.get("task"), offset=data.get("offset", 0)),
+            return dict(actions=ops.ACTIONS, library=repo.library(db), runs=repo.recent(db, data.get("task"), offset=data.get("offset", 0)),
                         limit=profile.policy(app.home)[0]["maxSteps"])
         if method == "studio-save":
             return repo.save_library(app, data)

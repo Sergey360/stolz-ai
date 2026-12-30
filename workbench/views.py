@@ -190,7 +190,7 @@ class Windows:
             return dict(base(store), number=self.serial)
 
     def expire(self, now):
-        for ticket, deadline in list(self.studio.items()):
+        for ticket, (deadline, _) in list(self.studio.items()):
             if deadline <= now:
                 del self.studio[ticket]
         for attempt, record in list(self.attempts.items()):
@@ -211,16 +211,15 @@ class Windows:
             self.sessions[token] = now + SESSION_IDLE
             return True
 
-    def issue_studio(self):
-        # This table belongs to exactly one running service. No task, path,
-        # project credential or owner token travels to the browser.
+    def issue_studio(self, task=""):
+        # Only the single-use grant travels in the URL. Resolve the task after exchange.
         with self.lock:
             now = time.monotonic()
             self.expire(now)
             if len(self.studio) >= 16 or len(self.sessions) >= 256:
                 raise Block(UNAVAILABLE)
             ticket = secrets.token_urlsafe(32)
-            self.studio[ticket] = now + LIFETIME
+            self.studio[ticket] = (now + LIFETIME, task)
             return ticket
 
     def exchange(self, store, method, data, token):
@@ -228,11 +227,12 @@ class Windows:
             with self.lock:
                 now = time.monotonic()
                 self.expire(now)
-                if data or not self.studio.pop(token, None) or len(self.sessions) >= 256:
+                pending = self.studio.pop(token, None) if not data else None
+                if not pending or len(self.sessions) >= 256:
                     raise Block(UNAVAILABLE)
                 child = secrets.token_urlsafe(32)
                 self.sessions[child] = now + SESSION_IDLE
-                return {"child": child}
+                return {"child": child, **({"task": pending[1]} if pending[1] else {})}
         attempt = data.get("attempt")
         if not _hex(attempt) or not token:
             raise Block(UNAVAILABLE)

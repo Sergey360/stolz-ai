@@ -136,6 +136,8 @@ def inspect(app, data):
         "linked": bool(task.get("change")),
         "question": bool(task.get("question")),
     }
+    if not row and (group := app.initiatives.summary(key)):
+        result["initiative"] = group
     if not refusal:
         # The signed-in local UI names the precise subject. Confirmations expire
         # on restart or any change to the task, plan, API calls or drafts.

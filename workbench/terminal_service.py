@@ -199,6 +199,9 @@ def dispatch(app, op, data):
         return {"reads": sorted(READS), "receipts": True, "interactive": 1}
     limits, _ = policy(app.home)
     require("read" not in limits["disabled"], "policy")
+    if op == "providers":
+        require(not data)
+        return app.readiness.report()
     if op.startswith("ui-"):
         from . import terminal_forms
 

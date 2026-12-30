@@ -1,6 +1,11 @@
 """Offline help and shell completions. No profile, filesystem or provider lookups."""
 
 COMMANDS = {
+    "providers": (
+        "",
+        "Показать подключения и результаты проверок без запуска клиентов.",
+        "Show connections and last checks without launching any clients.",
+    ),
     "projects": (
         "",
         "Показать доступные проекты и их ID.",
@@ -60,7 +65,8 @@ def help_text(group, command, en):
             "Проекты и задачи. F1 — помощь, N — новая задача, F6 — отправить. Для скриптов используйте stolz task --help.",
             "Projects and tasks. F1 for help, N for a new task, F6 to send. For scripts see stolz task --help.",
         )
-    heading = "stolz [--home PATH] task"
+    group_suffix = "" if command == "providers" else " task"
+    heading = "stolz [--home PATH]" + group_suffix
     if not command:
         lines = [
             tr("Stolz AI · Задачи в терминале", "Stolz AI · Terminal tasks"),
@@ -111,6 +117,7 @@ def help_text(group, command, en):
                 )
             )
         example = {
+            "providers": "providers --json",
             "projects": "projects --json",
             "list": "list --waiting --json",
             "show": "show TASK_ID --json",
@@ -121,7 +128,7 @@ def help_text(group, command, en):
             "receipt": "receipt REQUEST_ID --json",
             "completion": "completion powershell",
         }[command]
-        lines.extend(["", "stolz task " + example])
+        lines.extend(["", f"stolz{group_suffix} {example}"])
     lines.extend(
         [
             "",

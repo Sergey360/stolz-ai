@@ -5,7 +5,7 @@ import re
 
 VERSION = 1
 WRITES = frozenset(("new", "send", "answer"))
-READS = frozenset(("projects", "list", "show", "watch", "receipt"))
+READS = frozenset(("providers", "projects", "list", "show", "watch", "receipt"))
 MAX_STDIN = 192_000
 REQUEST = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{11,95}")
 ID = re.compile("[a-f0-9]{32}")
@@ -97,6 +97,43 @@ def decode(op, raw):
         raise Fault("answer" if op == "answer" else "stdin") from None
 
 
+CONNECTION_STATUS = {
+    "found": ("CLI найден. Запросите список моделей.", "CLI found. Check the model list."),
+    "configured": ("Подключение настроено. Можно запросить список моделей.", "Connection configured. Check the model list."),
+    "pinned": ("Вы выбрали эту установку CLI.", "You selected this CLI installation."),
+    "choose": ("Найдено несколько установок. Выберите одну.", "Multiple installations found. Choose one."),
+    "changed": ("Настройки или программа изменились. Проверьте подключение заново.", "Settings or the client changed. Check the connection again."),
+    "off": ("Автопоиск выключен. Запустите поиск вручную.", "Automatic search is off. Search manually."),
+    "missing": ("CLI не найден. Укажите путь или установите клиент.", "CLI not found. Enter the path or install the client."),
+    "blocked": ("Проверку запрещает политика профиля.", "Profile policy blocks this check."),
+    "catalog": ("Список моделей получен.", "Model list received."),
+    "noCatalog": ("Список моделей недоступен. Проверьте адрес и версию.", "No model list returned. Check the address and version."),
+    "signin": ("Требуется вход. Войдите в CLI или укажите ключ API.", "Sign in to the CLI or supply an API key."),
+    "forbidden": ("Провайдер отказал в доступе. Проверьте права учётной записи.", "Provider denied access. Check account permissions."),
+    "version": ("Версия CLI не поддерживает проверку. Обновите клиент.", "CLI version does not support this check. Update the client."),
+    "model": ("Модели нет в списке. Уточните её название.", "Model absent from the list. Check the model name."),
+    "effort": ("Уровень рассуждения недоступен. Выберите другой или оставьте значение по умолчанию.", "Reasoning level unavailable. Choose another or use the default."),
+    "choice": ("CLI не подтвердил модель или уровень рассуждения. Обновите список моделей.", "CLI did not confirm the requested model or reasoning. Check the list."),
+    "modelUnverified": ("Ответ получен. Провайдер не подтвердил выбранную модель.", "Response received. The provider did not confirm the selected model."),
+    "effortUnverified": ("Ответ получен. Уровень рассуждения не подтверждён.", "Response received. Reasoning level unconfirmed."),
+    "answered": ("Модель ответила на пробный запрос.", "The model answered the test request."),
+    "protocol": ("Ответ не удалось разобрать. Проверьте формат API или версию CLI.", "Could not read the response. Check the API format or CLI version."),
+    "tools": ("Клиент запросил инструменты. Проверка остановлена.", "The client requested tools. Check stopped."),
+    "busy": ("Подключение занято. Повторите проверку позже.", "Connection busy. Try again later."),
+    "timeout": ("Истекло время проверки. Проверьте соединение.", "Check timed out. Check connectivity."),
+    "cancelled": ("Проверка остановлена.", "Check stopped."),
+    "unknown": ("Исход запроса неизвестен. Проверьте расход у провайдера. Для повтора откройте запрос заново.", "Outcome unknown. You may have been charged. Check usage before retrying."),
+    "network": ("Нет связи. Проверьте сеть и адрес.", "Cannot connect. Check the network and address."),
+    "tls": ("Ошибка защищённого соединения. Проверьте сертификат.", "Secure connection failed. Check the certificate."),
+    "redirect": ("API перенаправил запрос. Укажите конечный адрес.", "API redirected the request. Enter the final address."),
+    "server": ("Провайдер временно недоступен. Повторите позже.", "Provider unavailable. Try again later."),
+    "quota": ("Лимит исчерпан. Проверьте квоту провайдера.", "Usage limit reached. Check the provider quota."),
+    "rejected": ("Запрос отклонён. Проверьте формат API и модель.", "Request rejected. Check the API format and model."),
+    "expired": ("Результат устарел. Повторите проверку.", "Result expired. Check again."),
+    "running": ("Идёт проверка…", "Checking…"),
+}
+
+
 def projected(op, data):
     """Only these fields may cross from a service response to terminal output."""
 
@@ -112,6 +149,34 @@ def projected(op, data):
         require(isinstance(items, list), "incompatible")
         return [fields(row, names) for row in items]
 
+    if op == "providers":
+        result = fields(data, "version ttl")
+        require(result["version"] == 1 and type(result["ttl"]) is int, "incompatible")
+        entries = data.get("entries")
+        require(isinstance(entries, list) and len(entries) <= 36, "incompatible")
+        result["entries"] = []
+        for source in entries:
+            row = fields(source, "connection status login running canCheck")
+            require(isinstance(row["connection"], str) and re.fullmatch(
+                r"gigacode|codex|qwen|claude|api-(?:[1-9]|[12][0-9]|3[0-2])", row["connection"]
+            ), "incompatible")
+            require(all(type(row[k]) is bool for k in ("login", "running", "canCheck"))
+                    and row["status"] in CONNECTION_STATUS, "incompatible")
+            for name in ("catalog", "probe"):
+                if name not in source:
+                    continue
+                proof = fields(source[name], "version at code " + ("role" if name == "probe" else "count"))
+                require(proof["version"] == 1 and type(proof["at"]) is int
+                        and 0 <= proof["at"] < 10000000000 and proof["code"] in CONNECTION_STATUS
+                        and type(proof.get("count", 0)) is int
+                        and proof.get("role", "primary") in
+                        ("primary", "reviewer", "planner", "documentation", "delegate"), "incompatible")
+                if "stale" in source[name]:
+                    require(source[name]["stale"] in ("expired", "changed"), "incompatible")
+                    proof["stale"] = source[name]["stale"]
+                row[name] = proof
+            result["entries"].append(row)
+        return result
     if op in ("projects", "list"):
         names = (
             "id name"

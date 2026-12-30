@@ -102,8 +102,8 @@ void stolz_start_error(void) {
         [NSApplication sharedApplication];
         NSAlert *alert = [NSAlert new];
         alert.messageText = @"Stolz AI";
-        alert.informativeText = @"Проверьте поддержку Metal и доступ к службе Stolz AI. Чтобы открыть веб-интерфейс, выполните в Терминале команду ниже.\n\n"
-                                 @"Check Metal support and access to the Stolz AI service. For the browser, run this command in Terminal.\n\n"
+        alert.informativeText = @"Проверьте поддержку Metal и доступ к службе Stolz AI. При нескольких профилях укажите папку через --home. Чтобы открыть веб-интерфейс, выполните в Терминале команду ниже.\n\n"
+                                 @"Check Metal support and access to the Stolz AI service. Use --home to select one of several profiles. For the browser, run this command in Terminal.\n\n"
                                  @"\"/Applications/Stolz AI.app/Contents/MacOS/StolzAI\" --web";
         [alert runModal];
     }

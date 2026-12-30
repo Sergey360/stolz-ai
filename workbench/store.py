@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -22,7 +23,7 @@ SESSION_INDEX = """CREATE TABLE IF NOT EXISTS session_owners(
 
 def schema_level(db):
     level = db.execute("PRAGMA user_version").fetchone()[0]
-    if level not in (0, 2, 3, 4, 5, 6, 7, 8, 9, 10):
+    if level not in (0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16):
         raise Block("Нужна служба, совместимая с версией профиля")
     return level
 
@@ -105,10 +106,17 @@ def summary(task):
 
 
 class Store:
-    def __init__(self, home):
+    def __init__(self, home, *, service_lease=None):
         self.home = Path(home).resolve()
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.lock = Lock(self.home / "service.lock")
+        # A launched service holds the same lease until its final receipt is durable.
+        lock_path = self.home / "service.lock"
+        if service_lease is not None and (
+            not isinstance(service_lease, Lock) or service_lease.f.closed
+            or not os.path.samestat(os.fstat(service_lease.f.fileno()), lock_path.lstat())
+        ):
+            raise Block("Не подтверждён владелец профиля")
+        self.lock = None if service_lease is not None else Lock(lock_path)
         self.mutex = threading.RLock()
         self.epoch = uuid.uuid4().hex
         self.ticks = deque(maxlen=1024)
@@ -132,10 +140,14 @@ class Store:
             from .terminal_forms import initialize as initialize_forms
 
             initialize_forms(self.db)
+            from .initiative_store import initialize as initialize_initiatives
+
+            initialize_initiatives(self.db)
         except BaseException:
             if hasattr(self, "db"):
                 self.db.close()
-            self.lock.close()
+            if self.lock is not None:
+                self.lock.close()
             raise
 
     def _open(self, legacy):
@@ -279,8 +291,19 @@ class Store:
                     "INSERT OR REPLACE INTO settings VALUES (?,?)",
                     (key, json.dumps(value)),
                 )
+                if key == "providerTeams" and any(
+                    role.get("connection") == "claude" for item in value["items"].values()
+                    for role in item["roles"].values()
+                ):
+                    require_version(self.db, 12)
+                if key == "apiModels" and any(
+                        v.get("actions") or v.get("billing") or v["protocol"] not in ("chat", "responses")
+                        for v in value.values()):
+                    require_version(self.db, 12)
                 if key == "apiModels" and any(v.get("features") for v in value.values()):
                     require_version(self.db, 10)
+                if key.startswith("directories:"):
+                    require_version(self.db, 15)
                 if key == "workspace":
                     require_version(self.db, profile_version(value.get("connectionId")))
                 self.notify()
@@ -307,7 +330,8 @@ class Store:
 
     def close(self):
         self.db.close()
-        self.lock.close()
+        if self.lock is not None:
+            self.lock.close()
 
     def get(self, key):
         with self.mutex:
@@ -539,72 +563,85 @@ class Store:
 
     def save(self, t, kind=None, msg=None, *, mutation=None, event_node=None, acknowledge=None):
         with self.mutex, self.db:
-            if self.retired("removedTask", digest(t["id"])):
-                raise Block("Задача удалена")
-            if mutation:
-                mutation(self.db)
-            # Never downgrade a profile while saving a new task. Older dispatchers
-            # cannot interpret a pending verification or a guarded continuation.
-            required = 4 if t.get("turn") or t.get("checkRunning") else (
-                3 if t.get("reviewer", {}).get("enabled") else 0
-            )
-            connection = t.get("connection", {})
-            require_version(self.db, 8 if t.get("team") else max(required, profile_version(connection.get("id"))))
-            staged = t.pop("_archive", [])
-            for rev, node, body in staged:
-                self.db.execute(
-                    "INSERT INTO results(id,rev,node,at,body) VALUES(?,?,?,?,?)",
-                    (t["id"], rev, node, time.time(), body),
-                )
-            t["updated"] = time.time()
-            if t.get("released"):
-                self.db.execute(
-                    "UPDATE feature_trees SET phase='released' WHERE id=? AND phase='removing'",
-                    (t["id"],),
-                )
-            if t.get("feature") and kind == "user" and t["generation"] == 0:
-                self.db.execute(
-                    "UPDATE feature_trees SET phase='ready',body=? WHERE id=? AND phase='creating'",
-                    (json.dumps(t["feature"]), t["id"]),
-                )
+            self.write_task(t, kind, msg, mutation=mutation, event_node=event_node, acknowledge=acknowledge)
+
+    def write_task(self, t, kind=None, msg=None, *, mutation=None, event_node=None, acknowledge=None):
+        """Caller owns the mutex and transaction, including batches of new initiative roots."""
+        if self.retired("removedTask", digest(t["id"])):
+            raise Block("Задача удалена")
+        if mutation:
+            mutation(self.db)
+        # Never downgrade a profile while saving a new task. Older dispatchers
+        # cannot interpret a pending verification or a guarded continuation.
+        required = 4 if t.get("turn") or t.get("checkRunning") else (
+            3 if t.get("reviewer", {}).get("enabled") else 0
+        )
+        connection = t.get("connection", {})
+        if t.get("routing"):
+            require_version(self.db, 16)
+        if t.get("directories"):
+            require_version(self.db, 15)
+        require_version(self.db, 8 if t.get("team") else max(required, profile_version(connection.get("id"))))
+        staged = t.pop("_archive", [])
+        for rev, node, body in staged:
             self.db.execute(
-                """INSERT INTO tasks_v2 VALUES (?,?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET modified=excluded.modified,
-                state=excluded.state,body=excluded.body""",
+                "INSERT INTO results(id,rev,node,at,body) VALUES(?,?,?,?,?)",
+                (t["id"], rev, node, time.time(), body),
+            )
+        t["updated"] = time.time()
+        if t.get("released"):
+            self.db.execute(
+                "UPDATE feature_trees SET phase='released' WHERE id=? AND phase='removing'",
+                (t["id"],),
+            )
+        if t.get("feature") and kind == "user" and t["generation"] == 0:
+            self.db.execute(
+                "UPDATE feature_trees SET phase='ready',body=? WHERE id=? AND phase='creating'",
+                (json.dumps(t["feature"]), t["id"]),
+            )
+        self.db.execute(
+            """INSERT INTO tasks_v2 VALUES (?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET modified=excluded.modified,
+            state=excluded.state,body=excluded.body""",
+            (
+                t["id"],
+                t["created"],
+                t["updated"],
+                t["state"],
+                json.dumps(t, ensure_ascii=False),
+            ),
+        )
+        if kind:
+            self.db.execute(
+                "INSERT INTO history(id,at,kind,message,rev,node) VALUES (?,?,?,?,?,?)",
                 (
                     t["id"],
-                    t["created"],
                     t["updated"],
-                    t["state"],
-                    json.dumps(t, ensure_ascii=False),
+                    kind,
+                    msg,
+                    t["revision"],
+                    t.get("focus", "") if event_node is None else event_node,
                 ),
             )
-            if kind:
-                self.db.execute(
-                    "INSERT INTO history(id,at,kind,message,rev,node) VALUES (?,?,?,?,?,?)",
-                    (
-                        t["id"],
-                        t["updated"],
-                        kind,
-                        msg,
-                        t["revision"],
-                        t.get("focus", "") if event_node is None else event_node,
-                    ),
-                )
-            self._card(t)
-            self._remember_sessions(t)
-            # Acknowledgements reference the job row, including a just-created job.
-            # A failed receipt rolls back the job, history and inbox together.
-            if acknowledge:
-                acknowledge(self.db, t["id"])
-            self.notify(t["id"])
+        self._card(t)
+        self._remember_sessions(t)
+        # Acknowledgements reference the job row, including a just-created job.
+        # A failed receipt rolls back the job, history and inbox together.
+        if acknowledge:
+            acknowledge(self.db, t["id"])
+        self.notify(t["id"])
 
     def remove(self, task):
         key = task["id"]
         with self.mutex:
+            if self.get(key).get("studioReservation"):
+                raise Block("Сначала сверьте незавершённый видеозаказ в сценарии.")
             db = self.db
             reset = False
             with db:
+                from .initiative_store import removed
+
+                removed(db, key)
                 self._remember_sessions(task, history=True)
                 db.execute(
                     "INSERT OR IGNORE INTO settings SELECT 'retiredSession:' || stamp,'true' "

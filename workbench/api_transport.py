@@ -2,6 +2,7 @@
 
 import base64
 import http.client
+import io
 import json
 import re
 import socket
@@ -21,7 +22,15 @@ CATALOG_TIMEOUT = 15
 CONNECT_TIMEOUT = 10
 CONNECTING = threading.BoundedSemaphore(2)
 RESOURCES = {"chat": "/chat/completions", "responses": "/responses", "catalog": "/models",
-             "images": "/images/generations"}
+             "images": "/images/generations", "messages": "/messages", "messagesCatalog": "/models",
+             "asr": "/audio/transcriptions", "speech": "/audio/speech",
+             "effect": "/sound-generation?output_format=pcm_24000", "upload": "/files",
+             "remove": "/files/{}", "order": "/videos", "status": "/videos/{}",
+             "cancel": "/videos/{}/cancel", "download": "/videos/{}/content"}
+RAW_JSON = {"asr", "upload", "remove", "order", "status", "cancel"}
+BINARY = {"speech": ("audio/wav", "audio/x-wav", "application/octet-stream"),
+          "effect": ("audio/pcm", "audio/x-pcm", "application/octet-stream"), "download": ("video/mp4",)}
+REMOTE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,159}")
 
 
 class Refused(Exception):
@@ -71,6 +80,10 @@ def payload(protocol, model, effort, instruction, fragment):
         ]
         if effort:
             body["reasoning_effort"] = effort
+    elif protocol == "messages":
+        body.update(system=instruction, messages=[dict(role="user", content=fragment)], max_tokens=4096)
+        if effort:
+            body["output_config"] = dict(effort=effort)
     elif protocol == "responses":
         body.update(instructions=instruction, input=fragment, store=False)
         if effort:
@@ -111,6 +124,9 @@ def usage(data, headers, credential):
     counts = data.get("usage")
     if isinstance(counts, dict):
         total = counts.get("total_tokens")
+        if total is None and all(type(counts.get(k)) is int and counts[k] >= 0
+                                 for k in ("input_tokens", "output_tokens")):
+            total = counts["input_tokens"] + counts["output_tokens"]
         if type(total) is int and 0 <= total < 10**12:
             result["tokens"] = total
     prices = headers.get_all("x-litellm-response-cost", [])
@@ -136,7 +152,22 @@ def text_result(protocol, data):
         raise Refused("incomplete")
     if any(data.get(k) for k in ("tool_calls", "tools", "function_call", "required_action")):
         raise Refused("tools")
-    if protocol == "chat":
+    if protocol == "messages":
+        if (data.get("type") != "message" or data.get("role") != "assistant"
+                or data.get("stop_reason") != "end_turn" or not data.get("model")
+                or not isinstance(data.get("content"), list) or data.get("stop_sequence") is not None):
+            raise Refused("incomplete")
+        texts = []
+        for part in data["content"]:
+            if part.get("type") in ("thinking", "redacted_thinking"):
+                continue
+            if (part.get("type") != "text" or not isinstance(part.get("text"), str)
+                    or part.keys() - {"type", "text", "citations"}):
+                raise Refused("tools")
+            texts.append(part["text"])
+        text = "\n".join(texts)
+        effort = (data.get("output_config") or {}).get("effort")
+    elif protocol == "chat":
         choice, = data["choices"]
         message = choice["message"]
         if message.get("tool_calls") or message.get("function_call"):
@@ -170,6 +201,44 @@ def text_result(protocol, data):
     return dict(text=clean(text, MAX_TEXT),
                 reportedModel=identifier(data["model"]) if data.get("model") else None,
                 reportedEffort=identifier(effort, 32) if effort else None)
+
+
+class ReplyReader(io.RawIOBase):
+    """Bound each receive, including the first status line, without replaying bytes.
+
+    A blocking Winsock read in another thread may outlive shutdown(SHUT_RDWR).
+    The ordinary socket makefile cannot be reused after a timeout. Instead retain
+    its reference for HTTPResponse's lifetime and read from the same socket.
+    """
+
+    def __init__(self, sock, interrupted, deadline):
+        self.sock, self.interrupted, self.deadline = sock, interrupted, deadline
+        self.owner = sock.makefile("rb", buffering=0)
+
+    def makefile(self, mode):
+        if mode != "rb":
+            raise ValueError("read-only")
+        return io.BufferedReader(self)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        while not self.interrupted.is_set():
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                break
+            self.sock.settimeout(min(left, 0.25))
+            try:
+                return self.sock.recv_into(buffer)
+            except TimeoutError:
+                continue
+        raise TimeoutError("request interrupted")
+
+    def close(self):
+        if not self.closed:
+            self.owner.close()
+        super().close()
 
 
 class Call:
@@ -225,13 +294,26 @@ class Call:
         if self.interrupted.is_set() or self.sock is None:
             raise Refused("network")
 
-    def request(self, base, protocol, body, authorize, *, seconds=None, attachments=False):
+    def request(self, base, protocol, body, authorize, *, seconds=None, attachments=False,
+                resource=None, sink=None, boundary=None):
         parts = urlsplit(address(base))
-        endpoint = parts.path + RESOURCES[protocol]
-        raw = json.dumps(body, ensure_ascii=False, allow_nan=False).encode() if body is not None else None
+        route = RESOURCES[protocol]
+        if "{}" in route:
+            if not isinstance(resource, str) or not REMOTE_ID.fullmatch(resource):
+                raise Refused("format")
+            route = route.format(resource)
+        if (protocol in BINARY) != (sink is not None):
+            raise Refused("format")
+        endpoint = parts.path + route
+        if boundary:
+            if protocol not in ("upload", "asr") or not re.fullmatch("[a-f0-9]{32}", boundary):
+                raise Refused("format")
+            raw = body
+        else:
+            raw = json.dumps(body, ensure_ascii=False, allow_nan=False).encode() if body is not None else None
         if raw and len(raw) > (MAX_BINARY_BODY if attachments else 192 * 1024):
             raise Refused("size")
-        timeout = CATALOG_TIMEOUT if protocol == "catalog" else TIMEOUT
+        timeout = CATALOG_TIMEOUT if protocol in ("catalog", "messagesCatalog") else TIMEOUT
         if seconds is not None:
             timeout = min(seconds, timeout)
         deadline = time.monotonic() + timeout
@@ -252,16 +334,36 @@ class Call:
             if self.interrupted.is_set():
                 raise Refused("network")
             headers = {"Accept": "application/json", "Connection": "close", "Host": parts.netloc}
+            if sink is not None:
+                headers["Accept"] = ", ".join(BINARY[protocol])
             if raw:
-                headers["Content-Type"] = "application/json"
+                headers["Content-Type"] = "multipart/form-data; boundary=" + boundary if boundary else "application/json"
             credential = authorize()  # re-check task, grant, version and one-time send
             if self.interrupted.is_set() or time.monotonic() >= deadline:
                 raise Refused("network")
-            if credential:
-                headers["Authorization"] = "Bearer " + credential
-            conn.request("GET" if raw is None else "POST", endpoint, body=raw, headers=headers)
+            if protocol in ("messages", "messagesCatalog"):
+                headers["anthropic-version"] = "2023-06-01"
+                if credential:
+                    headers["x-api-key"] = credential
+            elif credential:
+                if protocol == "effect":
+                    headers["xi-api-key"] = credential
+                else:
+                    headers["Authorization"] = "Bearer " + credential
+            method = "DELETE" if protocol == "remove" else "GET" if raw is None else "POST"
+            conn.request(method, endpoint, body=raw, headers=headers)
+
+            def response_reader(sock, *args, **kwargs):
+                return http.client.HTTPResponse(ReplyReader(sock, self.interrupted, deadline), *args, **kwargs)
+
+            conn.response_class = response_reader
             with conn.getresponse() as response:
-                return self.receive(response, protocol, credential)
+                result = self.receive(response, protocol, credential, sink=sink)
+                if protocol == "messages" and (
+                        result["reportedModel"] != body["model"] or result.get("reportedEffort")
+                        and (body.get("output_config") or {}).get("effort") not in (None, result["reportedEffort"])):
+                    raise Refused("format")
+                return result
         except ssl.SSLError:
             raise Refused("tls") from None
         except (OSError, http.client.HTTPException):
@@ -271,29 +373,50 @@ class Call:
             conn.close()
             self.sock = None
 
-    def receive(self, response, protocol, credential):
+    def receive(self, response, protocol, credential, *, sink=None):
         status = response.status
-        if status != 200:
+        if status != 200 and not (protocol in ("order", "upload", "cancel") and status in (201, 202)):
             if 300 <= status < 400:
                 raise Refused("redirect")
             if status in (401, 403):
-                raise Refused("auth")
+                denied = Refused("auth")
+                denied.status = status
+                raise denied
             if status == 429:
                 raise Refused("quota")
             if status >= 500 or status == 408:
                 raise Refused("server")
+            if status in (404, 410) and protocol in ("status", "download"):
+                raise Refused("expired")
             raise Refused("rejected")
         if (len(response.headers.get_all("Content-Type", [])) != 1
-                or response.headers.get_content_type() != "application/json"
-                or response.getheader("Content-Encoding", "identity") != "identity"):
+                or response.headers.get_content_type() not in BINARY.get(protocol, ("application/json",))
+                or response.getheader("Content-Encoding", "identity") != "identity"
+                or response.headers.get_all("Content-Range") or response.headers.get_all("Location")):
             raise Refused("format")
         limit = MAX_IMAGE_REPLY if protocol == "images" else MAX_BYTES
+        if sink is not None:
+            limit = sink.limit - len(sink)
         lengths = response.headers.get_all("Content-Length", [])
         transfer = response.headers.get_all("Transfer-Encoding", [])
         if len(lengths) > 1 or transfer and (lengths or transfer != ["chunked"]):
             raise Refused("format")
         if lengths and (not re.fullmatch("[0-9]{1,9}", lengths[0]) or int(lengths[0]) > limit):
             raise Refused("size")
+        if sink is not None:
+            self.usage = usage({}, response.headers, credential)
+            count = 0
+            while not self.interrupted.is_set():
+                block = response.read(min(128 * 1024, limit + 1 - count))
+                if not block:
+                    break
+                count += len(block)
+                if count > limit:
+                    raise Refused("size")
+                sink.append(block)
+            if self.interrupted.is_set() or not count or lengths and count != int(lengths[0]):
+                raise Refused("network")
+            return {}
         raw = response.read(limit + 1)
         if self.interrupted.is_set() or lengths and len(raw) != int(lengths[0]):
             raise Refused("network")
@@ -303,11 +426,17 @@ class Call:
             obj = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid)
             if not isinstance(obj, dict):
                 raise ValueError
-            if protocol != "catalog":
+            if protocol not in ("catalog", "messagesCatalog"):
                 self.usage = usage(obj, response.headers, credential)
+            if protocol in RAW_JSON:
+                if obj.get("error") or obj.get("tool_calls") or obj.get("url") or obj.get("download_url"):
+                    raise Refused("format")
+                if credential and credential in json.dumps(obj, ensure_ascii=False):
+                    raise Refused("format")
+                return obj
             if protocol == "images":
                 return image_result(obj, credential)
-            result = catalog(obj) if protocol == "catalog" else text_result(protocol, obj)
+            result = catalog(obj) if protocol in ("catalog", "messagesCatalog") else text_result(protocol, obj)
             encoded = json.dumps(result, ensure_ascii=False)
             encoded.encode("utf-8")
             if credential and credential in encoded:

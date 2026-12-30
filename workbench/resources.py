@@ -22,7 +22,8 @@ def namespace(home):
 
 def retained(t):
     if (
-        t.get("nativePending")
+        t.get("studioReservation")
+        or t.get("nativePending")
         or t.get("checkRunning")
         or t.get("turnUnknown")
         or t.get("inflight")
@@ -102,6 +103,11 @@ class Lease(list):
     reservation = None
 
 
+def write_paths(task):
+    return ({task["root"], (task.get("parent") or task)["note"]}
+            | {r["path"] for r in task.get("directories", []) if r["mode"] == "write"}) - {""}
+
+
 def claims(task):
     """Exclusive keys, plus nonexclusive ancestor keys. Never record private paths."""
     exact = set()
@@ -110,7 +116,7 @@ def claims(task):
     def physical(p):
         return digest(str(identity(p)))
 
-    for path in filter(None, (task["root"], (task.get("parent") or task)["note"])):
+    for path in write_paths(task):
         p = Path(path)
         exact.add(digest(os.path.normcase(str(p))))
         exact.add(digest(physical(p.parent) + "/" + p.name.casefold()))
@@ -161,9 +167,7 @@ def acquire(task, home=None, *, hold=False):
                 holder.close()
                 db.execute("DELETE FROM owners WHERE id=?", (uid,))
             # Keep previous-version locks for compatibility with existing controllers.
-            for path in sorted(
-                {task["root"], (task.get("parent") or task)["note"]} - {""}
-            ):
+            for path in sorted(write_paths(task)):
                 locks.append(
                     Lock(
                         Path(tempfile.gettempdir()).resolve()

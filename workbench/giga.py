@@ -9,7 +9,7 @@ from pathlib import Path
 from gigacode2api.protocol import EXCLUDED, FLAGS, MAX_REPLY, wire
 
 from . import VERSION
-from .runner import Block, Child, Login, LostReply, Retry, run
+from .runner import Block, Child, Login, LostReply, QuotaRejected, Retry, run
 
 
 class ClientCredentialsRequired(Block):
@@ -182,6 +182,22 @@ def _session_id(value):
     return value
 
 
+def quota_refusal(event, previous, model=None):
+    if (not isinstance(event, dict)
+            or set(event) - {"type", "subtype", "is_error", "code", "session_id", "model",
+                             "result", "permission_denials", "num_turns"}
+            or event.get("type") != "result" or event.get("is_error") is not True
+            or event.get("subtype", "error") != "error"
+            or event.get("code") not in QuotaRejected.CODES
+            or event.get("result") not in (None, "")
+            or event.get("permission_denials", []) != []
+            or type(event.get("num_turns", 0)) is not int or event.get("num_turns", 0) != 0
+            or event.get("model", model) != model):
+        return False
+    sid = event.get("session_id")
+    return (_session_id(sid) == previous) if previous else (sid is None or bool(_session_id(sid)))
+
+
 def cli_turn(
     argv, cwd, prompt, check, timeout, previous=None, *, independent=False, observe=None
 ):
@@ -205,10 +221,15 @@ def cli_turn(
     check()
     if data:
         try:
-            response = json.loads(data)
+            from .agent_protocol import unique
+
+            response = json.loads(data, object_pairs_hook=unique)
             final = (
                 response[-1] if isinstance(response, list) and response else response
             )
+            if (not independent and (not isinstance(response, list) or len(response) == 1)
+                    and quota_refusal(final, previous)):
+                raise QuotaRejected()
             if (previous and isinstance(final, dict)
                     and (rc or final.get("is_error"))
                     and final.get("code") == "session_not_found"):
